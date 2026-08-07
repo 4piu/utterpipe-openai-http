@@ -135,6 +135,6 @@ Tagged releases contain native Windows, macOS, and Linux archives plus checksums
 and an SBOM.
 
 See the [provider specification](docs/SPEC.md) and the host-neutral
-[UtterPipe v2 specification](https://github.com/4piu/utterpipe/blob/main/docs/SPEC.md).
+[UtterPipe v1 specification](https://github.com/4piu/utterpipe/blob/main/docs/SPEC.md).
 
 Licensed under Apache-2.0.

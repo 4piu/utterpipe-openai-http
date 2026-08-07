@@ -748,10 +748,10 @@ fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
             "protocol versions contain an out-of-range integer",
         ));
     }
-    if hello.protocol != "utterpipe.tts" || !hello.versions.contains(&2) {
+    if hello.protocol != "utterpipe.tts" || !hello.versions.contains(&1) {
         return Err(WireError::new(
             "unsupported_protocol",
-            "the host did not offer utterpipe.tts protocol major 2",
+            "the host did not offer utterpipe.tts protocol major 1",
         ));
     }
     if hello.expected_provider != PROVIDER_SLUG {
@@ -786,7 +786,7 @@ fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
         session,
         json!({
             "protocol": "utterpipe.tts",
-            "version": 2,
+            "version": 1,
             "framing": "UTP1",
             "provider": {
                 "slug": PROVIDER_SLUG,

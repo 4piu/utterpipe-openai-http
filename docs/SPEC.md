@@ -3,11 +3,11 @@
 - Status: implemented
 - Provider slug: `openai-http`
 - Executable: `utterpipe-openai-http`
-- Provider version: `0.2.0`
-- UtterPipe protocol major: `2`
+- Provider version: `0.1.0`
+- UtterPipe protocol major: `1`
 
 This document is normative for this provider. It supplements the host-neutral
-[UtterPipe v2 specification](https://github.com/4piu/utterpipe/blob/main/docs/SPEC.md).
+[UtterPipe v1 specification](https://github.com/4piu/utterpipe/blob/main/docs/SPEC.md).
 
 ## 1. Scope
 
@@ -53,7 +53,7 @@ Hello reports:
   "slug":"openai-http",
   "name":"OpenAI-compatible HTTP TTS provider",
   "vendor":"UtterPipe contributors",
-  "version":"0.2.0"
+  "version":"0.1.0"
 }
 ```
 
