@@ -111,11 +111,11 @@ licenses on a user's behalf.
 
 ## Packaging
 
-A future release archive must contain the executable, this README, `LICENSE`,
-generated third-party notices, an SBOM, and a SHA-256 checksum. No packaging or
-CI workflow is checked in yet. No engine, model, voice, credential, or provider
-configuration may be bundled. Releases must be built with `--locked`; target
-support and signing/notarization status must be stated per artifact.
+Tagged releases build native Windows, macOS, and Linux archives containing the
+provider, this README, the specification, and `LICENSE`. Each archive has a
+SHA-256 checksum; the release also carries corresponding source and a CycloneDX
+SBOM. No engine, model, voice, credential, or provider configuration is bundled.
+Artifacts are unsigned unless their release notes state otherwise.
 
 See [SPEC.md](SPEC.md) for the complete normative provider behavior.
 
