@@ -25,6 +25,11 @@ curl -fsSL https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/ins
 irm https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.ps1 | iex
 ```
 
+The same one-line command handles initial installation, reinstallation, and
+updates. Run it again to verify and replace the executable with the current
+latest release. Stop running provider instances first, especially on Windows
+where an active executable may be locked.
+
 The default destinations are `${XDG_BIN_HOME:-$HOME/.local/bin}` on Unix and
 `%LOCALAPPDATA%\Programs\UtterPipe\bin` on Windows. Agent Speak discovers the
 provider there through `PATH`, or beside its own executable.
