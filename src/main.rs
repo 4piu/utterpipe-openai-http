@@ -62,6 +62,8 @@ enum TransportArg {
 enum HttpAudioFormatArg {
     Wav,
     Pcm,
+    Mp3,
+    Opus,
 }
 
 impl From<HttpAudioFormatArg> for HttpAudioFormat {
@@ -69,6 +71,8 @@ impl From<HttpAudioFormatArg> for HttpAudioFormat {
         match value {
             HttpAudioFormatArg::Wav => Self::Wav,
             HttpAudioFormatArg::Pcm => Self::Pcm,
+            HttpAudioFormatArg::Mp3 => Self::Mp3,
+            HttpAudioFormatArg::Opus => Self::Opus,
         }
     }
 }

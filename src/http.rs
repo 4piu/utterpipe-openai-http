@@ -22,17 +22,20 @@ pub struct SynthesisConfig {
     pub voice_id: String,
     pub max_audio_bytes: usize,
     pub timeout: Duration,
+    pub incremental: bool,
 }
 
 pub enum SynthesisOutput {
     Complete {
         bytes: Vec<u8>,
-        metadata: WavMetadata,
+        format: HttpAudioFormat,
+        wav_metadata: Option<WavMetadata>,
     },
     Incremental {
         byte_length: usize,
         frame_count: usize,
-        metadata: PcmMetadata,
+        format: HttpAudioFormat,
+        pcm_metadata: Option<PcmMetadata>,
     },
 }
 
@@ -99,6 +102,8 @@ pub async fn synthesize(
     let (response_format, accept) = match config.resolved.http_audio_format {
         HttpAudioFormat::Wav => ("wav", "audio/wav"),
         HttpAudioFormat::Pcm => ("pcm", "application/octet-stream"),
+        HttpAudioFormat::Mp3 => ("mp3", "audio/mpeg"),
+        HttpAudioFormat::Opus => ("opus", "audio/ogg"),
     };
     let request_body = SpeechRequest {
         model: &config.model_id,
@@ -141,6 +146,23 @@ pub async fn synthesize(
                     .ok_or(SynthesisError::InvalidAudio)?;
                 stream_pcm(response, config.max_audio_bytes, metadata, audio_sender).await
             }
+            HttpAudioFormat::Mp3 | HttpAudioFormat::Opus if config.incremental => {
+                stream_encoded(
+                    response,
+                    config.max_audio_bytes,
+                    config.resolved.http_audio_format,
+                    audio_sender,
+                )
+                .await
+            }
+            HttpAudioFormat::Mp3 | HttpAudioFormat::Opus => {
+                read_complete_encoded(
+                    response,
+                    config.max_audio_bytes,
+                    config.resolved.http_audio_format,
+                )
+                .await
+            }
         }
     };
 
@@ -171,7 +193,44 @@ async fn read_complete_wav(
         bytes.extend_from_slice(&chunk);
     }
     let metadata = normalize_pcm16_wav(&mut bytes).map_err(|_| SynthesisError::InvalidAudio)?;
-    Ok(SynthesisOutput::Complete { bytes, metadata })
+    Ok(SynthesisOutput::Complete {
+        bytes,
+        format: HttpAudioFormat::Wav,
+        wav_metadata: Some(metadata),
+    })
+}
+
+async fn read_complete_encoded(
+    response: reqwest::Response,
+    max_audio_bytes: usize,
+    format: HttpAudioFormat,
+) -> Result<SynthesisOutput, SynthesisError> {
+    debug_assert!(matches!(
+        format,
+        HttpAudioFormat::Mp3 | HttpAudioFormat::Opus
+    ));
+    let capacity = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .unwrap_or(0)
+        .min(max_audio_bytes);
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| map_audio_error(&error))?;
+        if bytes.len().saturating_add(chunk.len()) > max_audio_bytes {
+            return Err(SynthesisError::OutputTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err(SynthesisError::InvalidAudio);
+    }
+    Ok(SynthesisOutput::Complete {
+        bytes,
+        format,
+        wav_metadata: None,
+    })
 }
 
 async fn stream_pcm(
@@ -223,7 +282,52 @@ async fn stream_pcm(
     Ok(SynthesisOutput::Incremental {
         byte_length,
         frame_count,
-        metadata,
+        format: HttpAudioFormat::Pcm,
+        pcm_metadata: Some(metadata),
+    })
+}
+
+async fn stream_encoded(
+    response: reqwest::Response,
+    max_audio_bytes: usize,
+    format: HttpAudioFormat,
+    audio_sender: mpsc::Sender<Vec<u8>>,
+) -> Result<SynthesisOutput, SynthesisError> {
+    debug_assert!(matches!(
+        format,
+        HttpAudioFormat::Mp3 | HttpAudioFormat::Opus
+    ));
+    let mut byte_length = 0_usize;
+    let mut frame_count = 0_usize;
+    let mut stream = response.bytes_stream();
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| map_audio_error(&error))?;
+        if byte_length.saturating_add(chunk.len()) > max_audio_bytes {
+            return Err(SynthesisError::OutputTooLarge);
+        }
+        for part in chunk.chunks(MAX_INCREMENTAL_FRAME_BYTES) {
+            if part.is_empty() {
+                continue;
+            }
+            audio_sender
+                .send(part.to_vec())
+                .await
+                .map_err(|_| SynthesisError::Cancelled)?;
+            byte_length += part.len();
+            frame_count += 1;
+            yield_now().await;
+        }
+    }
+
+    if byte_length == 0 {
+        return Err(SynthesisError::InvalidAudio);
+    }
+    Ok(SynthesisOutput::Incremental {
+        byte_length,
+        frame_count,
+        format,
+        pcm_metadata: None,
     })
 }
 

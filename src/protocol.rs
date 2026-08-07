@@ -33,6 +33,8 @@ const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 const CANCELLATION_GRACE: Duration = Duration::from_secs(1);
 const WAV_FORMAT: &str = "audio/wav;codec=pcm_s16le";
 const PCM_FORMAT: &str = "audio/pcm;codec=pcm_s16le";
+const MP3_FORMAT: &str = "audio/mpeg";
+const OGG_OPUS_FORMAT: &str = "audio/ogg;codecs=opus";
 
 #[derive(Debug, Error)]
 pub enum ProtocolFailure {
@@ -78,6 +80,7 @@ struct RuntimeState {
     max_audio_bytes: usize,
     synthesis_timeout: Duration,
     delivery: Delivery,
+    audio_format: &'static str,
 }
 
 struct ActiveSynthesis {
@@ -85,6 +88,7 @@ struct ActiveSynthesis {
     cancellation: CancellationToken,
     cancellation_deadline: Option<Instant>,
     delivery: Delivery,
+    audio_format: &'static str,
     pcm_metadata: Option<PcmMetadata>,
     chunks: tokio::sync::mpsc::Receiver<Vec<u8>>,
     chunks_closed: bool,
@@ -231,19 +235,21 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                     input_task.abort();
                     return Err(ProtocolFailure::TaskFailed);
                 }
-                let metadata = current.pcm_metadata.ok_or(ProtocolFailure::TaskFailed)?;
                 if !current.began {
-                    write_event(
-                        &mut stdout,
-                        "synthesis.audio_begin",
+                    let params = if let Some(metadata) = current.pcm_metadata {
                         json!({
                             "request_id": current.id,
-                            "format": PCM_FORMAT,
+                            "format": current.audio_format,
                             "sample_rate_hz": metadata.sample_rate_hz,
                             "channels": metadata.channels
-                        }),
-                    )
-                    .await?;
+                        })
+                    } else {
+                        json!({
+                            "request_id": current.id,
+                            "format": current.audio_format
+                        })
+                    };
+                    write_event(&mut stdout, "synthesis.audio_begin", params).await?;
                     current.began = true;
                 }
                 write_frame(&mut stdout, AUDIO_KIND, &chunk).await?;
@@ -455,10 +461,11 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                     }
                     match initialize(&request.params, chosen_session) {
                         Ok(state) => {
-                            let (delivery_mode, audio_format) = match state.delivery {
-                                Delivery::Complete => ("complete", WAV_FORMAT),
-                                Delivery::Incremental => ("incremental", PCM_FORMAT),
+                            let delivery_mode = match state.delivery {
+                                Delivery::Complete => "complete",
+                                Delivery::Incremental => "incremental",
                             };
+                            let audio_format = state.audio_format;
                             runtime = Some(state);
                             initialized = true;
                             write_result(
@@ -541,6 +548,7 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                             voice_id: state.voice_id.clone(),
                             max_audio_bytes: state.max_audio_bytes,
                             timeout: state.synthesis_timeout,
+                            incremental: state.delivery == Delivery::Incremental,
                         };
                         let task_cancellation = cancellation.clone();
                         let (audio_sender, chunks) = tokio::sync::mpsc::channel(4);
@@ -558,6 +566,7 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                             cancellation,
                             cancellation_deadline: None,
                             delivery: state.delivery,
+                            audio_format: state.audio_format,
                             pcm_metadata: state.resolved.pcm_metadata,
                             chunks,
                             chunks_closed: false,
@@ -699,7 +708,7 @@ fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
                 "voice_import": false
             },
             "delivery_modes": ["incremental", "complete"],
-            "audio_formats": [PCM_FORMAT, WAV_FORMAT],
+            "audio_formats": [OGG_OPUS_FORMAT, MP3_FORMAT, PCM_FORMAT, WAV_FORMAT],
             "options_schema": options_schema()
         }),
     ))
@@ -765,7 +774,7 @@ fn initialize(params: &Value, session: Session) -> Result<RuntimeState, WireErro
     let resolved = options
         .validate_and_resolve()
         .map_err(|error| WireError::new("invalid_options", error.public_message()))?;
-    let delivery = negotiate_delivery(&resolved, &params, session)?;
+    let (delivery, audio_format) = negotiate_delivery(&resolved, &params, session)?;
 
     Ok(RuntimeState {
         resolved,
@@ -775,6 +784,7 @@ fn initialize(params: &Value, session: Session) -> Result<RuntimeState, WireErro
         max_audio_bytes,
         synthesis_timeout,
         delivery,
+        audio_format,
     })
 }
 
@@ -782,7 +792,7 @@ fn negotiate_delivery(
     resolved: &ResolvedOptions,
     params: &InitializeParams,
     session: Session,
-) -> Result<Delivery, WireError> {
+) -> Result<(Delivery, &'static str), WireError> {
     if session == Session::Management
         && params
             .accepted_delivery_modes
@@ -793,42 +803,31 @@ fn negotiate_delivery(
             .iter()
             .any(|format| format == WAV_FORMAT)
     {
-        return Ok(Delivery::Complete);
+        return Ok((Delivery::Complete, WAV_FORMAT));
     }
-    match resolved.http_audio_format {
-        HttpAudioFormat::Wav
-            if params
-                .accepted_delivery_modes
-                .iter()
-                .any(|mode| mode == "complete")
-                && params
-                    .accepted_audio_formats
-                    .iter()
-                    .any(|format| format == WAV_FORMAT) =>
-        {
-            Ok(Delivery::Complete)
+    let (audio_format, complete, incremental, description) = match resolved.http_audio_format {
+        HttpAudioFormat::Wav => (WAV_FORMAT, true, false, "complete PCM16 WAV"),
+        HttpAudioFormat::Pcm => (PCM_FORMAT, false, true, "incremental raw PCM16"),
+        HttpAudioFormat::Mp3 => (MP3_FORMAT, true, true, "MP3"),
+        HttpAudioFormat::Opus => (OGG_OPUS_FORMAT, true, true, "Ogg Opus"),
+    };
+    let accepts_format = params
+        .accepted_audio_formats
+        .iter()
+        .any(|format| format == audio_format);
+    if accepts_format {
+        for mode in &params.accepted_delivery_modes {
+            match mode.as_str() {
+                "complete" if complete => return Ok((Delivery::Complete, audio_format)),
+                "incremental" if incremental => return Ok((Delivery::Incremental, audio_format)),
+                _ => {}
+            }
         }
-        HttpAudioFormat::Pcm
-            if params
-                .accepted_delivery_modes
-                .iter()
-                .any(|mode| mode == "incremental")
-                && params
-                    .accepted_audio_formats
-                    .iter()
-                    .any(|format| format == PCM_FORMAT) =>
-        {
-            Ok(Delivery::Incremental)
-        }
-        HttpAudioFormat::Wav => Err(WireError::new(
-            "invalid_options",
-            "the host must accept complete PCM16 WAV delivery",
-        )),
-        HttpAudioFormat::Pcm => Err(WireError::new(
-            "invalid_options",
-            "the host must accept incremental raw PCM16 delivery",
-        )),
     }
+    Err(WireError::new(
+        "invalid_options",
+        format!("the host must accept a compatible {description} delivery pair"),
+    ))
 }
 
 fn catalog_voices(params: &Value, state: &RuntimeState) -> Result<Value, WireError> {
@@ -930,51 +929,49 @@ async fn write_synthesis_outcome<W: AsyncWrite + Unpin>(
     outcome: Result<SynthesisOutput, SynthesisError>,
 ) -> Result<(), ProtocolFailure> {
     match outcome {
-        Ok(SynthesisOutput::Complete { bytes, metadata })
-            if active.delivery == Delivery::Complete
-                && !active.began
-                && active.sent_bytes == 0
-                && active.sent_frames == 0 =>
+        Ok(SynthesisOutput::Complete {
+            bytes,
+            format,
+            wav_metadata,
+        }) if active.delivery == Delivery::Complete
+            && http_format_name(format) == active.audio_format
+            && !active.began
+            && active.sent_bytes == 0
+            && active.sent_frames == 0 =>
         {
-            write_result(
-                writer,
-                &active.id,
-                json!({
-                    "audio": {
-                        "format": WAV_FORMAT,
-                        "byte_length": bytes.len(),
-                        "sample_rate_hz": metadata.sample_rate_hz,
-                        "channels": metadata.channels
-                    }
-                }),
-            )
-            .await?;
+            let mut audio = json!({
+                "format": active.audio_format,
+                "byte_length": bytes.len()
+            });
+            if let Some(metadata) = wav_metadata {
+                audio["sample_rate_hz"] = json!(metadata.sample_rate_hz);
+                audio["channels"] = json!(metadata.channels);
+            }
+            write_result(writer, &active.id, json!({"audio": audio})).await?;
             write_frame(writer, AUDIO_KIND, &bytes).await
         }
         Ok(SynthesisOutput::Incremental {
             byte_length,
             frame_count,
-            metadata,
+            format,
+            pcm_metadata,
         }) if active.delivery == Delivery::Incremental
+            && http_format_name(format) == active.audio_format
             && active.began
             && active.sent_bytes == byte_length
             && active.sent_frames == frame_count
-            && active.pcm_metadata == Some(metadata) =>
+            && active.pcm_metadata == pcm_metadata =>
         {
-            write_result(
-                writer,
-                &active.id,
-                json!({
-                    "audio": {
-                        "format": PCM_FORMAT,
-                        "byte_length": byte_length,
-                        "sample_rate_hz": metadata.sample_rate_hz,
-                        "channels": metadata.channels,
-                        "frame_count": frame_count
-                    }
-                }),
-            )
-            .await
+            let mut audio = json!({
+                "format": active.audio_format,
+                "byte_length": byte_length,
+                "frame_count": frame_count
+            });
+            if let Some(metadata) = pcm_metadata {
+                audio["sample_rate_hz"] = json!(metadata.sample_rate_hz);
+                audio["channels"] = json!(metadata.channels);
+            }
+            write_result(writer, &active.id, json!({"audio": audio})).await
         }
         Ok(_) => {
             write_error(
@@ -991,6 +988,15 @@ async fn write_synthesis_outcome<W: AsyncWrite + Unpin>(
             let wire_error = WireError::new(error.protocol_code(), error.to_string());
             write_error(writer, &active.id, &wire_error).await
         }
+    }
+}
+
+fn http_format_name(format: HttpAudioFormat) -> &'static str {
+    match format {
+        HttpAudioFormat::Wav => WAV_FORMAT,
+        HttpAudioFormat::Pcm => PCM_FORMAT,
+        HttpAudioFormat::Mp3 => MP3_FORMAT,
+        HttpAudioFormat::Opus => OGG_OPUS_FORMAT,
     }
 }
 

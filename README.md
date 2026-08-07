@@ -6,8 +6,8 @@ Protocol. It supervises no service and downloads no models.
 
 The provider accepts either an explicitly loopback HTTP endpoint or an
 explicitly remote HTTPS endpoint. It sends one non-retried request and accepts
-either complete PCM16 RIFF/WAVE audio or incrementally delivered raw PCM16.
-Redirects and proxies are disabled.
+complete PCM16 RIFF/WAVE, incremental raw PCM16, or unchanged MP3/Ogg Opus with
+complete or incremental delivery. Redirects and proxies are disabled.
 
 ## Build
 
@@ -71,6 +71,11 @@ segments and must end at a `v1` API root.
 incremental delivery. For the exact official `https://api.openai.com/v1`
 endpoint, PCM defaults to 24 kHz mono. OpenAI-compatible endpoints must set both
 `pcm_sample_rate_hz` and `pcm_channels`, because raw samples carry no metadata.
+Selecting `mp3` or `opus` asks the host to negotiate complete or incremental
+compressed delivery. The provider removes HTTP transfer framing and relays the
+entity body unchanged; Agent Speak validates and decodes it. This keeps the
+provider small and avoids duplicate codec work. Compressed modes omit PCM
+metadata because their streams are self-describing.
 
 When `api_key_env` is present, only the environment-variable name is configured.
 The provider resolves the value at initialization, sends it as a Bearer token,
@@ -83,8 +88,8 @@ included even when absent from the manifest.
 
 ## Privacy, billing, and cancellation
 
-Synthesis text is sent to the configured service. Complete WAV responses are
-kept in memory; PCM uses bounded incremental buffers and backpressure. The
+Synthesis text is sent to the configured service. Complete responses are kept
+in memory; incremental PCM/MP3/Opus uses bounded buffers and backpressure. The
 provider does not log request or response bodies and writes no cache or
 operational data. Consult the selected service for its retention and privacy
 policy.

@@ -83,7 +83,12 @@ impl ProviderProcess {
         );
         assert_eq!(
             response["result"]["audio_formats"],
-            json!(["audio/pcm;codec=pcm_s16le", "audio/wav;codec=pcm_s16le"])
+            json!([
+                "audio/ogg;codecs=opus",
+                "audio/mpeg",
+                "audio/pcm;codec=pcm_s16le",
+                "audio/wav;codec=pcm_s16le"
+            ])
         );
     }
 
@@ -121,6 +126,8 @@ impl ProviderProcess {
                 },
                 "accepted_delivery_modes": ["incremental", "complete"],
                 "accepted_audio_formats": [
+                    "audio/ogg;codecs=opus",
+                    "audio/mpeg",
                     "audio/pcm;codec=pcm_s16le",
                     "audio/wav;codec=pcm_s16le"
                 ]
@@ -128,12 +135,47 @@ impl ProviderProcess {
         );
         let response = self.response();
         assert_eq!(response["result"]["delivery_mode"], expected_delivery);
-        let expected_format = if expected_delivery == "incremental" {
-            "audio/pcm;codec=pcm_s16le"
-        } else {
-            "audio/wav;codec=pcm_s16le"
+        let expected_format = match (options["http_audio_format"].as_str(), expected_delivery) {
+            (Some("pcm"), "incremental") => "audio/pcm;codec=pcm_s16le",
+            (Some("mp3"), _) => "audio/mpeg",
+            (Some("opus"), _) => "audio/ogg;codecs=opus",
+            _ => "audio/wav;codec=pcm_s16le",
         };
         assert_eq!(response["result"]["audio_format"], expected_format);
+    }
+
+    fn initialize_compressed(
+        &mut self,
+        base_url: &str,
+        temp: &TempDir,
+        http_audio_format: &str,
+        delivery: &str,
+        wire_format: &str,
+    ) {
+        self.request(
+            "init",
+            "session.initialize",
+            json!({
+                "data_dir": temp.path().join("data").to_string_lossy(),
+                "cache_dir": temp.path().join("cache").to_string_lossy(),
+                "options": {
+                    "base_url": base_url,
+                    "transport": "loopback_http",
+                    "http_audio_format": http_audio_format
+                },
+                "selection": {"model_id": "mock-model", "voice_id": "mock-voice"},
+                "limits": {
+                    "max_text_code_points": 4096,
+                    "max_audio_bytes": 1_048_576,
+                    "synthesis_timeout_ms": 5000
+                },
+                "accepted_delivery_modes": [delivery],
+                "accepted_audio_formats": [wire_format]
+            }),
+        );
+        let response = self.response();
+        assert_eq!(response["result"]["delivery_mode"], delivery);
+        assert_eq!(response["result"]["audio_format"], wire_format);
     }
 
     fn shutdown(mut self) {
@@ -393,6 +435,145 @@ fn pcm_synthesis_delivers_aligned_audio_before_http_completion() {
     assert_eq!(body["response_format"], "pcm");
     provider.shutdown();
     server.join().unwrap();
+}
+
+#[test]
+fn mp3_synthesis_relays_arbitrary_chunks_before_http_completion() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release_sender, release_receiver) = mpsc::channel();
+    let (observed_sender, observed_receiver) = mpsc::channel();
+    let encoded = b"ID3\x04\0\0mock-mp3-payload";
+    let expected = encoded.to_vec();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        observed_sender
+            .send(read_http_request(&mut stream))
+            .unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        write_http_chunk(&mut stream, &encoded[..7]);
+        release_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        write_http_chunk(&mut stream, &encoded[7..]);
+        stream.write_all(b"0\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+    });
+
+    let temp = TempDir::new().unwrap();
+    let mut provider = ProviderProcess::spawn();
+    provider.hello("runtime");
+    provider.initialize_compressed(
+        &format!("http://{address}/v1"),
+        &temp,
+        "mp3",
+        "incremental",
+        "audio/mpeg",
+    );
+    provider.request("synth", "synthesis.start", json!({"text": "compressed"}));
+    let begin = provider.response();
+    assert_eq!(
+        begin["params"],
+        json!({"request_id":"synth","format":"audio/mpeg"})
+    );
+    let (kind, first) = read_frame(&mut provider.stdout);
+    assert_eq!(kind, AUDIO);
+    assert_eq!(first, expected[..7]);
+    release_sender.send(()).unwrap();
+
+    let mut returned = first;
+    let mut frames = 1_usize;
+    let terminal = loop {
+        let (kind, payload) = read_frame(&mut provider.stdout);
+        if kind == AUDIO {
+            returned.extend_from_slice(&payload);
+            frames += 1;
+        } else {
+            break serde_json::from_slice::<Value>(&payload).unwrap();
+        }
+    };
+    assert_eq!(returned, expected);
+    assert_eq!(terminal["result"]["audio"]["frame_count"], frames);
+    assert!(terminal["result"]["audio"].get("sample_rate_hz").is_none());
+    let (headers, body) = observed_receiver.recv().unwrap();
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("accept: audio/mpeg\r\n")
+    );
+    assert_eq!(body["response_format"], "mp3");
+    provider.shutdown();
+    server.join().unwrap();
+}
+
+#[test]
+fn complete_ogg_opus_is_one_unmodified_audio_frame() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let encoded = b"OggS\0mock-opus-payload".to_vec();
+    let expected = encoded.clone();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (headers, body) = read_http_request(&mut stream);
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("accept: audio/ogg\r\n")
+        );
+        assert_eq!(body["response_format"], "opus");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/ogg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            encoded.len()
+        )
+        .unwrap();
+        stream.write_all(&encoded).unwrap();
+    });
+
+    let temp = TempDir::new().unwrap();
+    let mut provider = ProviderProcess::spawn();
+    provider.hello("runtime");
+    provider.initialize_compressed(
+        &format!("http://{address}/v1"),
+        &temp,
+        "opus",
+        "complete",
+        "audio/ogg;codecs=opus",
+    );
+    provider.request("synth", "synthesis.start", json!({"text": "compressed"}));
+    let terminal = provider.response();
+    assert_eq!(terminal["result"]["audio"]["byte_length"], expected.len());
+    assert!(terminal["result"]["audio"].get("channels").is_none());
+    let (kind, returned) = read_frame(&mut provider.stdout);
+    assert_eq!(kind, AUDIO);
+    assert_eq!(returned, expected);
+    provider.shutdown();
+    server.join().unwrap();
+}
+
+#[test]
+fn compressed_formats_each_negotiate_complete_and_incremental() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    for (http_format, delivery, wire_format) in [
+        ("mp3", "complete", "audio/mpeg"),
+        ("opus", "incremental", "audio/ogg;codecs=opus"),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let mut provider = ProviderProcess::spawn();
+        provider.hello("runtime");
+        provider.initialize_compressed(&base_url, &temp, http_format, delivery, wire_format);
+        provider.shutdown();
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "initialization contacted the endpoint"
+    );
 }
 
 #[test]
