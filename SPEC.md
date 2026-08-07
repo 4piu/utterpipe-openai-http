@@ -313,7 +313,12 @@ For each UtterPipe `synthesis.start`, the provider uses complete delivery and:
 8. rejects a declared `Content-Length` above the negotiated audio limit;
 9. reads incrementally up to `max_audio_bytes + 1`, then errors if oversized;
 10. validates RIFF/WAVE PCM16 structure, channels, sample rate, internal sizes,
-    and decoded duration before returning it as the UtterPipe audio frame.
+    and decoded duration before returning it as the UtterPipe audio frame. A
+    complete bounded body may use paired `0xFFFFFFFF` RIFF and `data` length
+    sentinels emitted by streaming speech endpoints; the provider derives and
+    writes the final exact lengths before emitting the UtterPipe audio frame,
+    while still enforcing sample-frame alignment. A lone sentinel or any other
+    size mismatch is rejected.
 
 The provider does not transcode. A server that ignores `response_format: "wav"`
 or returns compressed/non-PCM WAV is incompatible with provider v1.

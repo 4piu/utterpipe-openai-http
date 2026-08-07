@@ -7,7 +7,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    audio::{WavMetadata, validate_pcm16_wav},
+    audio::{WavMetadata, normalize_pcm16_wav},
     config::ResolvedOptions,
 };
 
@@ -138,7 +138,7 @@ pub async fn synthesize(
             }
             bytes.extend_from_slice(&chunk);
         }
-        let metadata = validate_pcm16_wav(&bytes).map_err(|_| SynthesisError::InvalidAudio)?;
+        let metadata = normalize_pcm16_wav(&mut bytes).map_err(|_| SynthesisError::InvalidAudio)?;
         Ok(SynthesisOutput { bytes, metadata })
     };
 

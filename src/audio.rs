@@ -17,25 +17,58 @@ pub struct WavError;
 ///
 /// Returns [`WavError`] when the container, sizes, format, or sample layout is invalid.
 pub fn validate_pcm16_wav(bytes: &[u8]) -> Result<WavMetadata, WavError> {
+    inspect_pcm16_wav(bytes).map(|(metadata, _)| metadata)
+}
+
+/// Validate PCM16 WAV and finalize paired streaming length sentinels in place.
+///
+/// # Errors
+///
+/// Returns [`WavError`] under the same conditions as [`validate_pcm16_wav`].
+pub fn normalize_pcm16_wav(bytes: &mut [u8]) -> Result<WavMetadata, WavError> {
+    let (metadata, streaming_data_size_offset) = inspect_pcm16_wav(bytes)?;
+    if let Some(data_size_offset) = streaming_data_size_offset {
+        let riff_size =
+            u32::try_from(bytes.len().checked_sub(8).ok_or(WavError)?).map_err(|_| WavError)?;
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        bytes[data_size_offset..data_size_offset + 4]
+            .copy_from_slice(&metadata.data_bytes.to_le_bytes());
+    }
+    Ok(metadata)
+}
+
+fn inspect_pcm16_wav(bytes: &[u8]) -> Result<(WavMetadata, Option<usize>), WavError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(WavError);
     }
-    let riff_size = read_u32(bytes, 4)? as usize;
-    if riff_size.checked_add(8) != Some(bytes.len()) {
+    let riff_size = read_u32(bytes, 4)?;
+    let streaming_lengths = riff_size == u32::MAX;
+    if !streaming_lengths && (riff_size as usize).checked_add(8) != Some(bytes.len()) {
         return Err(WavError);
     }
 
     let mut position = 12_usize;
     let mut format = None;
     let mut data_bytes = None;
+    let mut streaming_data_length = false;
+    let mut streaming_data_size_offset = None;
     while position < bytes.len() {
         let header_end = position.checked_add(8).ok_or(WavError)?;
         if header_end > bytes.len() {
             return Err(WavError);
         }
         let id = &bytes[position..position + 4];
-        let size = read_u32(bytes, position + 4)? as usize;
+        let declared_size = read_u32(bytes, position + 4)?;
         let payload_start = header_end;
+        let streaming_data = id == b"data" && declared_size == u32::MAX;
+        if streaming_data && !streaming_lengths {
+            return Err(WavError);
+        }
+        let size = if streaming_data {
+            bytes.len().checked_sub(payload_start).ok_or(WavError)?
+        } else {
+            declared_size as usize
+        };
         let payload_end = payload_start.checked_add(size).ok_or(WavError)?;
         if payload_end > bytes.len() {
             return Err(WavError);
@@ -65,12 +98,15 @@ pub fn validate_pcm16_wav(bytes: &[u8]) -> Result<WavMetadata, WavError> {
                 return Err(WavError);
             }
             format = Some((sample_rate_hz, channels, expected_align));
-        } else if id == b"data"
-            && data_bytes
+        } else if id == b"data" {
+            if data_bytes
                 .replace(u32::try_from(size).map_err(|_| WavError)?)
                 .is_some()
-        {
-            return Err(WavError);
+            {
+                return Err(WavError);
+            }
+            streaming_data_length = streaming_data;
+            streaming_data_size_offset = streaming_data.then_some(position + 4);
         }
 
         position = payload_end.checked_add(size & 1).ok_or(WavError)?;
@@ -81,17 +117,23 @@ pub fn validate_pcm16_wav(bytes: &[u8]) -> Result<WavMetadata, WavError> {
     if position != bytes.len() {
         return Err(WavError);
     }
+    if streaming_lengths != streaming_data_length {
+        return Err(WavError);
+    }
 
     let (sample_rate_hz, channels, block_align) = format.ok_or(WavError)?;
     let data_bytes = data_bytes.ok_or(WavError)?;
     if data_bytes == 0 || data_bytes % u32::from(block_align) != 0 {
         return Err(WavError);
     }
-    Ok(WavMetadata {
-        sample_rate_hz,
-        channels,
-        data_bytes,
-    })
+    Ok((
+        WavMetadata {
+            sample_rate_hz,
+            channels,
+            data_bytes,
+        },
+        streaming_data_size_offset,
+    ))
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, WavError> {
@@ -140,6 +182,51 @@ mod tests {
                 data_bytes: 6
             }
         );
+    }
+
+    #[test]
+    fn validates_complete_streaming_length_sentinels() {
+        let mut bytes = wav(24_000, 1, &[0, 1, -1]);
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        assert_eq!(
+            validate_pcm16_wav(&bytes).unwrap(),
+            WavMetadata {
+                sample_rate_hz: 24_000,
+                channels: 1,
+                data_bytes: 6
+            }
+        );
+    }
+
+    #[test]
+    fn normalizes_complete_streaming_length_sentinels() {
+        let expected = wav(24_000, 1, &[0, 1, -1]);
+        let mut bytes = expected.clone();
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        assert_eq!(
+            normalize_pcm16_wav(&mut bytes).unwrap(),
+            WavMetadata {
+                sample_rate_hz: 24_000,
+                channels: 1,
+                data_bytes: 6
+            }
+        );
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn rejects_unpaired_streaming_length_sentinels() {
+        let mut riff_only = wav(24_000, 1, &[0]);
+        riff_only[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(validate_pcm16_wav(&riff_only).is_err());
+
+        let mut data_only = wav(24_000, 1, &[0]);
+        data_only[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(validate_pcm16_wav(&data_only).is_err());
     }
 
     #[test]

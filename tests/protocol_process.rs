@@ -161,6 +161,13 @@ fn pcm16_wav() -> Vec<u8> {
     bytes
 }
 
+fn streaming_pcm16_wav() -> Vec<u8> {
+    let mut bytes = pcm16_wav();
+    bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes
+}
+
 fn read_http_request(stream: &mut impl Read) -> (String, Value) {
     let mut bytes = Vec::new();
     let header_end = loop {
@@ -258,6 +265,45 @@ fn complete_synthesis_uses_exact_http_contract_and_reuses_process() {
             "instructions": "Speak clearly."
         })
     );
+    server.join().unwrap();
+}
+
+#[test]
+fn complete_synthesis_accepts_streaming_wav_length_sentinels() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let audio = streaming_pcm16_wav();
+    let expected_audio = pcm16_wav();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream.write_all(&audio).unwrap();
+    });
+
+    let temp = TempDir::new().unwrap();
+    let mut provider = ProviderProcess::spawn();
+    provider.hello("runtime");
+    provider.initialize(&format!("http://{address}/v1"), &temp);
+    provider.request(
+        "synth",
+        "synthesis.start",
+        json!({"text": "Streaming WAV sentinel test."}),
+    );
+    let response = provider.response();
+    assert_eq!(
+        response["result"]["audio"]["byte_length"],
+        expected_audio.len()
+    );
+    assert_eq!(response["result"]["audio"]["sample_rate_hz"], 24_000);
+    let (kind, returned_audio) = read_frame(&mut provider.stdout);
+    assert_eq!(kind, AUDIO);
+    assert_eq!(returned_audio, expected_audio);
+    provider.shutdown();
     server.join().unwrap();
 }
 
