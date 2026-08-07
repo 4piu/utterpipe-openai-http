@@ -23,12 +23,40 @@ pub enum Transport {
     RemoteHttps,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpAudioFormat {
+    #[default]
+    Wav,
+    Pcm,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcmMetadata {
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderOptions {
     pub base_url: String,
     #[serde(default)]
     pub transport: Transport,
+    #[serde(default)]
+    pub http_audio_format: HttpAudioFormat,
+    #[serde(
+        default,
+        deserialize_with = "optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pcm_sample_rate_hz: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pcm_channels: Option<u16>,
     #[serde(
         default,
         deserialize_with = "optional_non_null",
@@ -84,6 +112,8 @@ pub struct ResolvedOptions {
     pub endpoint: Url,
     pub client: reqwest::Client,
     pub api_key: Option<Arc<Zeroizing<String>>>,
+    pub http_audio_format: HttpAudioFormat,
+    pub pcm_metadata: Option<PcmMetadata>,
     pub speed: Option<f64>,
     pub instructions: Option<String>,
     pub voices: Vec<VoiceOption>,
@@ -116,6 +146,7 @@ impl ProviderOptions {
     /// configured credential, or HTTP-client initialization failure.
     pub fn validate_and_resolve(&self) -> Result<ResolvedOptions, ConfigError> {
         let endpoint = validate_endpoint(&self.base_url, self.transport)?;
+        let pcm_metadata = self.resolve_pcm_metadata(&endpoint)?;
 
         if let Some(speed) = self.speed
             && (!speed.is_finite() || !(0.25..=4.0).contains(&speed))
@@ -168,11 +199,57 @@ impl ProviderOptions {
             endpoint,
             client,
             api_key,
+            http_audio_format: self.http_audio_format,
+            pcm_metadata,
             speed: self.speed,
             instructions: self.instructions.clone(),
             voices: self.voices.clone(),
         })
     }
+
+    fn resolve_pcm_metadata(&self, endpoint: &Url) -> Result<Option<PcmMetadata>, ConfigError> {
+        match self.http_audio_format {
+            HttpAudioFormat::Wav => {
+                if self.pcm_sample_rate_hz.is_some() || self.pcm_channels.is_some() {
+                    return Err(ConfigError::Invalid(
+                        "pcm_sample_rate_hz and pcm_channels require http_audio_format = pcm",
+                    ));
+                }
+                Ok(None)
+            }
+            HttpAudioFormat::Pcm => {
+                let (sample_rate_hz, channels) = match (self.pcm_sample_rate_hz, self.pcm_channels)
+                {
+                    (Some(sample_rate_hz), Some(channels)) => (sample_rate_hz, channels),
+                    (None, None) if is_official_openai_speech_endpoint(endpoint) => (24_000, 1),
+                    _ => {
+                        return Err(ConfigError::Invalid(
+                            "pcm_sample_rate_hz and pcm_channels are both required for PCM on OpenAI-compatible endpoints",
+                        ));
+                    }
+                };
+                if !(8_000..=96_000).contains(&sample_rate_hz) {
+                    return Err(ConfigError::Invalid(
+                        "pcm_sample_rate_hz must be from 8000 through 96000",
+                    ));
+                }
+                if !(1..=2).contains(&channels) {
+                    return Err(ConfigError::Invalid("pcm_channels must be 1 or 2"));
+                }
+                Ok(Some(PcmMetadata {
+                    sample_rate_hz,
+                    channels,
+                }))
+            }
+        }
+    }
+}
+
+fn is_official_openai_speech_endpoint(endpoint: &Url) -> bool {
+    endpoint.scheme() == "https"
+        && endpoint.host_str() == Some("api.openai.com")
+        && endpoint.port_or_known_default() == Some(443)
+        && endpoint.path() == "/v1/audio/speech"
 }
 
 /// Validate a configured voice manifest without initializing HTTP state.
@@ -393,6 +470,9 @@ pub fn options_schema() -> Value {
         "properties": {
             "base_url": {"type": "string", "minLength": 1},
             "transport": {"enum": ["loopback_http", "remote_https"], "default": "loopback_http"},
+            "http_audio_format": {"enum": ["wav", "pcm"], "default": "wav"},
+            "pcm_sample_rate_hz": {"type": "integer", "minimum": 8000, "maximum": 96000},
+            "pcm_channels": {"type": "integer", "minimum": 1, "maximum": 2},
             "api_key_env": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]{0,127}$"},
             "speed": {"type": "number", "minimum": 0.25, "maximum": 4.0},
             "instructions": {"type": "string", "minLength": 1, "maxLength": 2048},
@@ -420,6 +500,9 @@ mod tests {
         ProviderOptions {
             base_url: base_url.to_owned(),
             transport,
+            http_audio_format: HttpAudioFormat::Wav,
+            pcm_sample_rate_hz: None,
+            pcm_channels: None,
             api_key_env: None,
             speed: None,
             instructions: None,
@@ -487,6 +570,8 @@ mod tests {
             json!({"base_url":"http://127.0.0.1/v1", "api_key_env":null}),
             json!({"base_url":"http://127.0.0.1/v1", "speed":null}),
             json!({"base_url":"http://127.0.0.1/v1", "instructions":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "pcm_sample_rate_hz":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "pcm_channels":null}),
             json!({"base_url":"http://127.0.0.1/v1", "voices":[{"id":"voice", "name":null}]}),
             json!({"base_url":"http://127.0.0.1/v1", "voices":[{"id":"voice", "description":null}]}),
         ] {
@@ -498,6 +583,58 @@ mod tests {
             "voices": [{"id": "voice", "unknown": true}]
         }));
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn pcm_metadata_is_explicit_for_compatible_endpoints() {
+        let mut options = options("http://127.0.0.1:8080/v1", Transport::LoopbackHttp);
+        options.http_audio_format = HttpAudioFormat::Pcm;
+        assert!(options.validate_and_resolve().is_err());
+
+        options.pcm_sample_rate_hz = Some(22_050);
+        options.pcm_channels = Some(2);
+        let resolved = options.validate_and_resolve().unwrap();
+        assert_eq!(
+            resolved.pcm_metadata,
+            Some(PcmMetadata {
+                sample_rate_hz: 22_050,
+                channels: 2
+            })
+        );
+    }
+
+    #[test]
+    fn official_openai_pcm_metadata_defaults_to_24khz_mono() {
+        let mut official = options("https://api.openai.com/v1", Transport::RemoteHttps);
+        official.http_audio_format = HttpAudioFormat::Pcm;
+        let resolved = official.validate_and_resolve().unwrap();
+        assert_eq!(
+            resolved.pcm_metadata,
+            Some(PcmMetadata {
+                sample_rate_hz: 24_000,
+                channels: 1
+            })
+        );
+
+        let mut lookalike = options("https://api.openai.com.example/v1", Transport::RemoteHttps);
+        lookalike.http_audio_format = HttpAudioFormat::Pcm;
+        assert!(lookalike.validate_and_resolve().is_err());
+    }
+
+    #[test]
+    fn pcm_metadata_rules_reject_partial_or_irrelevant_values() {
+        let mut wav = options("http://127.0.0.1:8080/v1", Transport::LoopbackHttp);
+        wav.pcm_sample_rate_hz = Some(24_000);
+        assert!(wav.validate_and_resolve().is_err());
+
+        let mut pcm = options("http://127.0.0.1:8080/v1", Transport::LoopbackHttp);
+        pcm.http_audio_format = HttpAudioFormat::Pcm;
+        pcm.pcm_sample_rate_hz = Some(7_999);
+        pcm.pcm_channels = Some(1);
+        assert!(pcm.validate_and_resolve().is_err());
+        pcm.pcm_sample_rate_hz = Some(24_000);
+        pcm.pcm_channels = Some(3);
+        assert!(pcm.validate_and_resolve().is_err());
     }
 
     #[test]

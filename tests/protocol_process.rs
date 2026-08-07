@@ -77,22 +77,42 @@ impl ProviderProcess {
         );
         let response = self.response();
         assert_eq!(response["result"]["provider"]["slug"], "openai-http");
-        assert_eq!(response["result"]["delivery_modes"], json!(["complete"]));
+        assert_eq!(
+            response["result"]["delivery_modes"],
+            json!(["incremental", "complete"])
+        );
+        assert_eq!(
+            response["result"]["audio_formats"],
+            json!(["audio/pcm;codec=pcm_s16le", "audio/wav;codec=pcm_s16le"])
+        );
     }
 
     fn initialize(&mut self, base_url: &str, temp: &TempDir) {
+        self.initialize_with_options(
+            temp,
+            &json!({
+                "base_url": base_url,
+                "transport": "loopback_http",
+                "speed": 1.25,
+                "instructions": "Speak clearly."
+            }),
+            "complete",
+        );
+    }
+
+    fn initialize_with_options(
+        &mut self,
+        temp: &TempDir,
+        options: &Value,
+        expected_delivery: &str,
+    ) {
         self.request(
             "init",
             "session.initialize",
             json!({
                 "data_dir": temp.path().join("data").to_string_lossy(),
                 "cache_dir": temp.path().join("cache").to_string_lossy(),
-                "options": {
-                    "base_url": base_url,
-                    "transport": "loopback_http",
-                    "speed": 1.25,
-                    "instructions": "Speak clearly."
-                },
+                "options": options,
                 "selection": {"model_id": "mock-model", "voice_id": "mock-voice"},
                 "limits": {
                     "max_text_code_points": 4096,
@@ -107,7 +127,13 @@ impl ProviderProcess {
             }),
         );
         let response = self.response();
-        assert_eq!(response["result"]["delivery_mode"], "complete");
+        assert_eq!(response["result"]["delivery_mode"], expected_delivery);
+        let expected_format = if expected_delivery == "incremental" {
+            "audio/pcm;codec=pcm_s16le"
+        } else {
+            "audio/wav;codec=pcm_s16le"
+        };
+        assert_eq!(response["result"]["audio_format"], expected_format);
     }
 
     fn shutdown(mut self) {
@@ -194,6 +220,13 @@ fn read_http_request(stream: &mut impl Read) -> (String, Value) {
     (headers, serde_json::from_slice(&body).unwrap())
 }
 
+fn write_http_chunk(stream: &mut impl Write, bytes: &[u8]) {
+    write!(stream, "{:X}\r\n", bytes.len()).unwrap();
+    stream.write_all(bytes).unwrap();
+    stream.write_all(b"\r\n").unwrap();
+    stream.flush().unwrap();
+}
+
 #[test]
 fn complete_synthesis_uses_exact_http_contract_and_reuses_process() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -265,6 +298,100 @@ fn complete_synthesis_uses_exact_http_contract_and_reuses_process() {
             "instructions": "Speak clearly."
         })
     );
+    server.join().unwrap();
+}
+
+#[test]
+fn pcm_synthesis_delivers_aligned_audio_before_http_completion() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release_sender, release_receiver) = mpsc::channel();
+    let (observed_sender, observed_receiver) = mpsc::channel();
+    let (early_sender, early_receiver) = mpsc::channel();
+    let expected_audio = [0_u8, 0, 100, 0, 156, 255, 25, 0, 231, 255];
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let observed = read_http_request(&mut stream);
+        observed_sender.send(observed).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        write_http_chunk(&mut stream, &expected_audio[..3]);
+        write_http_chunk(&mut stream, &expected_audio[3..6]);
+        let released_before_completion = release_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .is_ok();
+        early_sender.send(released_before_completion).unwrap();
+        write_http_chunk(&mut stream, &expected_audio[6..7]);
+        write_http_chunk(&mut stream, &expected_audio[7..]);
+        stream.write_all(b"0\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+    });
+
+    let temp = TempDir::new().unwrap();
+    let mut provider = ProviderProcess::spawn();
+    provider.hello("runtime");
+    provider.initialize_with_options(
+        &temp,
+        &json!({
+            "base_url": format!("http://{address}/v1"),
+            "transport": "loopback_http",
+            "http_audio_format": "pcm",
+            "pcm_sample_rate_hz": 24000,
+            "pcm_channels": 1
+        }),
+        "incremental",
+    );
+    provider.request(
+        "synth",
+        "synthesis.start",
+        json!({"text": "Stream this response."}),
+    );
+
+    let begin = provider.response();
+    assert_eq!(begin["kind"], "event");
+    assert_eq!(begin["event"], "synthesis.audio_begin");
+    assert_eq!(begin["params"]["request_id"], "synth");
+    assert_eq!(begin["params"]["sample_rate_hz"], 24_000);
+    let mut returned_audio = Vec::new();
+    let mut returned_frames = 0_usize;
+    while returned_audio.len() < 6 {
+        let (kind, payload) = read_frame(&mut provider.stdout);
+        assert_eq!(kind, AUDIO);
+        assert!(!payload.is_empty());
+        assert_eq!(payload.len() % 2, 0);
+        returned_audio.extend_from_slice(&payload);
+        returned_frames += 1;
+    }
+    assert_eq!(returned_audio, expected_audio[..6]);
+    release_sender.send(()).unwrap();
+
+    let terminal = loop {
+        let (kind, payload) = read_frame(&mut provider.stdout);
+        if kind == AUDIO {
+            assert_eq!(payload.len() % 2, 0);
+            returned_audio.extend_from_slice(&payload);
+            returned_frames += 1;
+        } else {
+            break serde_json::from_slice::<Value>(&payload).unwrap();
+        }
+    };
+    assert!(early_receiver.recv().unwrap());
+    assert_eq!(returned_audio, expected_audio);
+    assert_eq!(terminal["id"], "synth");
+    assert_eq!(terminal["result"]["audio"]["byte_length"], 10);
+    assert_eq!(terminal["result"]["audio"]["frame_count"], returned_frames);
+
+    let (headers, body) = observed_receiver.recv().unwrap();
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("accept: application/octet-stream\r\n")
+    );
+    assert_eq!(body["response_format"], "pcm");
+    provider.shutdown();
     server.join().unwrap();
 }
 
@@ -454,6 +581,31 @@ fn validation_and_health_do_not_contact_endpoint() {
     let mut provider = ProviderProcess::spawn();
     provider.hello("management");
     provider.initialize(&format!("http://{address}/v1"), &temp);
+    provider.request("validate", "provider.validate", json!({}));
+    assert_eq!(provider.response()["result"]["status"], "ready");
+    assert!(listener.accept().is_err());
+    provider.shutdown();
+}
+
+#[test]
+fn pcm_configuration_keeps_management_sessions_format_agnostic() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let temp = TempDir::new().unwrap();
+    let mut provider = ProviderProcess::spawn();
+    provider.hello("management");
+    provider.initialize_with_options(
+        &temp,
+        &json!({
+            "base_url": format!("http://{address}/v1"),
+            "transport": "loopback_http",
+            "http_audio_format": "pcm",
+            "pcm_sample_rate_hz": 24000,
+            "pcm_channels": 1
+        }),
+        "complete",
+    );
     provider.request("validate", "provider.validate", json!({}));
     assert_eq!(provider.response()["result"]["status"], "ready");
     assert!(listener.accept().is_err());

@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use utterpipe_openai_http::{
     PROVIDER_NAME, PROVIDER_SLUG, PROVIDER_VENDOR, PROVIDER_VERSION,
-    config::{ProviderOptions, Transport, VoiceOption, validate_voice_options},
+    config::{HttpAudioFormat, ProviderOptions, Transport, VoiceOption, validate_voice_options},
     protocol,
 };
 
@@ -22,6 +22,12 @@ enum Command {
         base_url: String,
         #[arg(long, value_enum, default_value_t = TransportArg::LoopbackHttp)]
         transport: TransportArg,
+        #[arg(long, value_enum, default_value_t = HttpAudioFormatArg::Wav)]
+        http_audio_format: HttpAudioFormatArg,
+        #[arg(long)]
+        pcm_sample_rate_hz: Option<u32>,
+        #[arg(long)]
+        pcm_channels: Option<u16>,
         #[arg(long)]
         api_key_env: Option<String>,
         #[arg(long)]
@@ -50,6 +56,21 @@ enum TransportArg {
     LoopbackHttp,
     #[value(name = "remote_https")]
     RemoteHttps,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum HttpAudioFormatArg {
+    Wav,
+    Pcm,
+}
+
+impl From<HttpAudioFormatArg> for HttpAudioFormat {
+    fn from(value: HttpAudioFormatArg) -> Self {
+        match value {
+            HttpAudioFormatArg::Wav => Self::Wav,
+            HttpAudioFormatArg::Pcm => Self::Pcm,
+        }
+    }
 }
 
 impl From<TransportArg> for Transport {
@@ -83,13 +104,16 @@ async fn run() -> Result<(), String> {
             println!("vendor: {PROVIDER_VENDOR}");
             println!("version: {PROVIDER_VERSION}");
             println!("protocol: utterpipe.tts v1");
-            println!("delivery: complete PCM16 WAV");
+            println!("delivery: complete PCM16 WAV or incremental raw PCM16");
             println!("capabilities: synthesis, cancellation, voice catalog");
             Ok(())
         }
         Command::Doctor {
             base_url,
             transport,
+            http_audio_format,
+            pcm_sample_rate_hz,
+            pcm_channels,
             api_key_env,
             speed,
             instructions,
@@ -98,6 +122,9 @@ async fn run() -> Result<(), String> {
             let options = ProviderOptions {
                 base_url,
                 transport: transport.into(),
+                http_audio_format: http_audio_format.into(),
+                pcm_sample_rate_hz,
+                pcm_channels,
                 api_key_env,
                 speed,
                 instructions,

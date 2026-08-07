@@ -4,14 +4,16 @@ use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde::Serialize;
 use thiserror::Error;
+use tokio::{sync::mpsc, task::yield_now};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     audio::{WavMetadata, normalize_pcm16_wav},
-    config::ResolvedOptions,
+    config::{HttpAudioFormat, PcmMetadata, ResolvedOptions},
 };
 
 const MAX_ERROR_BODY_BYTES: usize = 65_536;
+pub const MAX_INCREMENTAL_FRAME_BYTES: usize = 1_048_576;
 
 #[derive(Clone)]
 pub struct SynthesisConfig {
@@ -22,9 +24,16 @@ pub struct SynthesisConfig {
     pub timeout: Duration,
 }
 
-pub struct SynthesisOutput {
-    pub bytes: Vec<u8>,
-    pub metadata: WavMetadata,
+pub enum SynthesisOutput {
+    Complete {
+        bytes: Vec<u8>,
+        metadata: WavMetadata,
+    },
+    Incremental {
+        byte_length: usize,
+        frame_count: usize,
+        metadata: PcmMetadata,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -45,7 +54,7 @@ pub enum SynthesisError {
     ServiceFailure,
     #[error("speech audio exceeds the negotiated byte limit")]
     OutputTooLarge,
-    #[error("the speech service returned invalid or unsupported WAV audio")]
+    #[error("the speech service returned invalid or unsupported audio")]
     InvalidAudio,
 }
 
@@ -75,7 +84,7 @@ struct SpeechRequest<'a> {
     instructions: Option<&'a str>,
 }
 
-/// Perform exactly one non-retried speech request and validate its complete WAV body.
+/// Perform exactly one non-retried speech request and deliver its selected audio format.
 ///
 /// # Errors
 ///
@@ -85,12 +94,17 @@ pub async fn synthesize(
     config: SynthesisConfig,
     text: String,
     cancellation: CancellationToken,
+    audio_sender: mpsc::Sender<Vec<u8>>,
 ) -> Result<SynthesisOutput, SynthesisError> {
+    let (response_format, accept) = match config.resolved.http_audio_format {
+        HttpAudioFormat::Wav => ("wav", "audio/wav"),
+        HttpAudioFormat::Pcm => ("pcm", "application/octet-stream"),
+    };
     let request_body = SpeechRequest {
         model: &config.model_id,
         input: &text,
         voice: &config.voice_id,
-        response_format: "wav",
+        response_format,
         speed: config.resolved.speed,
         instructions: config.resolved.instructions.as_deref(),
     };
@@ -98,7 +112,7 @@ pub async fn synthesize(
         .resolved
         .client
         .post(config.resolved.endpoint.clone())
-        .header(reqwest::header::ACCEPT, "audio/wav")
+        .header(reqwest::header::ACCEPT, accept)
         .json(&request_body);
     if let Some(api_key) = &config.resolved.api_key {
         builder = builder.bearer_auth(api_key.as_str());
@@ -118,28 +132,16 @@ pub async fn synthesize(
             return Err(SynthesisError::OutputTooLarge);
         }
 
-        let capacity = response
-            .content_length()
-            .and_then(|length| usize::try_from(length).ok())
-            .unwrap_or(0)
-            .min(config.max_audio_bytes);
-        let mut bytes = Vec::with_capacity(capacity);
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| {
-                if error.is_body() || error.is_decode() {
-                    SynthesisError::InvalidAudio
-                } else {
-                    SynthesisError::Network
-                }
-            })?;
-            if bytes.len().saturating_add(chunk.len()) > config.max_audio_bytes {
-                return Err(SynthesisError::OutputTooLarge);
+        match config.resolved.http_audio_format {
+            HttpAudioFormat::Wav => read_complete_wav(response, config.max_audio_bytes).await,
+            HttpAudioFormat::Pcm => {
+                let metadata = config
+                    .resolved
+                    .pcm_metadata
+                    .ok_or(SynthesisError::InvalidAudio)?;
+                stream_pcm(response, config.max_audio_bytes, metadata, audio_sender).await
             }
-            bytes.extend_from_slice(&chunk);
         }
-        let metadata = normalize_pcm16_wav(&mut bytes).map_err(|_| SynthesisError::InvalidAudio)?;
-        Ok(SynthesisOutput { bytes, metadata })
     };
 
     tokio::select! {
@@ -147,6 +149,89 @@ pub async fn synthesize(
         () = cancellation.cancelled() => Err(SynthesisError::Cancelled),
         () = tokio::time::sleep(config.timeout) => Err(SynthesisError::Timeout),
         result = operation => result,
+    }
+}
+
+async fn read_complete_wav(
+    response: reqwest::Response,
+    max_audio_bytes: usize,
+) -> Result<SynthesisOutput, SynthesisError> {
+    let capacity = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .unwrap_or(0)
+        .min(max_audio_bytes);
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| map_audio_error(&error))?;
+        if bytes.len().saturating_add(chunk.len()) > max_audio_bytes {
+            return Err(SynthesisError::OutputTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let metadata = normalize_pcm16_wav(&mut bytes).map_err(|_| SynthesisError::InvalidAudio)?;
+    Ok(SynthesisOutput::Complete { bytes, metadata })
+}
+
+async fn stream_pcm(
+    response: reqwest::Response,
+    max_audio_bytes: usize,
+    metadata: PcmMetadata,
+    audio_sender: mpsc::Sender<Vec<u8>>,
+) -> Result<SynthesisOutput, SynthesisError> {
+    let frame_alignment = usize::from(metadata.channels) * 2;
+    let frame_limit = MAX_INCREMENTAL_FRAME_BYTES / frame_alignment * frame_alignment;
+    let mut pending = Vec::new();
+    let mut byte_length = 0_usize;
+    let mut frame_count = 0_usize;
+    let mut stream = response.bytes_stream();
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| map_audio_error(&error))?;
+        if byte_length
+            .saturating_add(pending.len())
+            .saturating_add(chunk.len())
+            > max_audio_bytes
+        {
+            return Err(SynthesisError::OutputTooLarge);
+        }
+        pending.extend_from_slice(&chunk);
+        let aligned_length = pending.len() / frame_alignment * frame_alignment;
+        let mut offset = 0_usize;
+        while offset < aligned_length {
+            let end = (offset + frame_limit).min(aligned_length);
+            let frame = pending[offset..end].to_vec();
+            let frame_length = frame.len();
+            audio_sender
+                .send(frame)
+                .await
+                .map_err(|_| SynthesisError::Cancelled)?;
+            byte_length += frame_length;
+            frame_count += 1;
+            offset = end;
+            yield_now().await;
+        }
+        if aligned_length != 0 {
+            pending.drain(..aligned_length);
+        }
+    }
+
+    if !pending.is_empty() || byte_length == 0 {
+        return Err(SynthesisError::InvalidAudio);
+    }
+    Ok(SynthesisOutput::Incremental {
+        byte_length,
+        frame_count,
+        metadata,
+    })
+}
+
+fn map_audio_error(error: &reqwest::Error) -> SynthesisError {
+    if error.is_body() || error.is_decode() {
+        SynthesisError::InvalidAudio
+    } else {
+        SynthesisError::Network
     }
 }
 

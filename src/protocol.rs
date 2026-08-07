@@ -16,7 +16,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     PROVIDER_NAME, PROVIDER_SLUG, PROVIDER_VENDOR, PROVIDER_VERSION,
     config::{
-        ProviderOptions, ResolvedOptions, options_schema, paths_are_equivalent, validate_identifier,
+        HttpAudioFormat, PcmMetadata, ProviderOptions, ResolvedOptions, options_schema,
+        paths_are_equivalent, validate_identifier,
     },
     http::{self, SynthesisConfig, SynthesisError, SynthesisOutput},
 };
@@ -31,6 +32,7 @@ const MAX_TEXT_CODE_POINTS: usize = 4_096;
 const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 const CANCELLATION_GRACE: Duration = Duration::from_secs(1);
 const WAV_FORMAT: &str = "audio/wav;codec=pcm_s16le";
+const PCM_FORMAT: &str = "audio/pcm;codec=pcm_s16le";
 
 #[derive(Debug, Error)]
 pub enum ProtocolFailure {
@@ -55,6 +57,12 @@ enum Session {
     Management,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Delivery {
+    Complete,
+    Incremental,
+}
+
 #[derive(Debug)]
 struct Request {
     id: String,
@@ -69,12 +77,20 @@ struct RuntimeState {
     max_text_code_points: usize,
     max_audio_bytes: usize,
     synthesis_timeout: Duration,
+    delivery: Delivery,
 }
 
 struct ActiveSynthesis {
     id: String,
     cancellation: CancellationToken,
     cancellation_deadline: Option<Instant>,
+    delivery: Delivery,
+    pcm_metadata: Option<PcmMetadata>,
+    chunks: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    chunks_closed: bool,
+    began: bool,
+    sent_bytes: usize,
+    sent_frames: usize,
     task: JoinHandle<Result<SynthesisOutput, SynthesisError>>,
 }
 
@@ -86,6 +102,7 @@ enum InputEvent {
 
 enum ActiveEvent {
     Input(Option<InputEvent>),
+    Chunk(Option<Vec<u8>>),
     Completed(Result<Result<SynthesisOutput, SynthesisError>, tokio::task::JoinError>),
     CancellationExpired,
 }
@@ -187,15 +204,17 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
             if let Some(deadline) = active_ref.cancellation_deadline {
                 tokio::select! {
                     biased;
-                    completion = &mut active_ref.task => ActiveEvent::Completed(completion),
                     message = input_receiver.recv() => ActiveEvent::Input(message),
+                    chunk = active_ref.chunks.recv(), if !active_ref.chunks_closed => ActiveEvent::Chunk(chunk),
+                    completion = &mut active_ref.task => ActiveEvent::Completed(completion),
                     () = tokio::time::sleep_until(deadline) => ActiveEvent::CancellationExpired,
                 }
             } else {
                 tokio::select! {
                     biased;
-                    completion = &mut active_ref.task => ActiveEvent::Completed(completion),
                     message = input_receiver.recv() => ActiveEvent::Input(message),
+                    chunk = active_ref.chunks.recv(), if !active_ref.chunks_closed => ActiveEvent::Chunk(chunk),
+                    completion = &mut active_ref.task => ActiveEvent::Completed(completion),
                 }
             }
         } else {
@@ -203,6 +222,38 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
         };
 
         match input {
+            ActiveEvent::Chunk(Some(chunk)) => {
+                let current = active.as_mut().ok_or(ProtocolFailure::TaskFailed)?;
+                if current.cancellation_deadline.is_some() {
+                    continue;
+                }
+                if current.delivery != Delivery::Incremental {
+                    input_task.abort();
+                    return Err(ProtocolFailure::TaskFailed);
+                }
+                let metadata = current.pcm_metadata.ok_or(ProtocolFailure::TaskFailed)?;
+                if !current.began {
+                    write_event(
+                        &mut stdout,
+                        "synthesis.audio_begin",
+                        json!({
+                            "request_id": current.id,
+                            "format": PCM_FORMAT,
+                            "sample_rate_hz": metadata.sample_rate_hz,
+                            "channels": metadata.channels
+                        }),
+                    )
+                    .await?;
+                    current.began = true;
+                }
+                write_frame(&mut stdout, AUDIO_KIND, &chunk).await?;
+                current.sent_bytes += chunk.len();
+                current.sent_frames += 1;
+            }
+            ActiveEvent::Chunk(None) => {
+                let current = active.as_mut().ok_or(ProtocolFailure::TaskFailed)?;
+                current.chunks_closed = true;
+            }
             ActiveEvent::Completed(completion) => {
                 let current = active.take().ok_or(ProtocolFailure::TaskFailed)?;
                 let Ok(outcome) = completion else {
@@ -215,7 +266,7 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                     input_task.abort();
                     return Err(ProtocolFailure::TaskFailed);
                 };
-                write_synthesis_outcome(&mut stdout, &current.id, outcome).await?;
+                write_synthesis_outcome(&mut stdout, current, outcome).await?;
             }
             ActiveEvent::CancellationExpired => {
                 if let Some(current) = active.take() {
@@ -225,14 +276,9 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                 return Err(ProtocolFailure::CancellationStuck);
             }
             ActiveEvent::Input(None | Some(InputEvent::Eof)) => {
-                if let Some(mut current) = active.take() {
+                if let Some(current) = active.take() {
                     current.cancellation.cancel();
-                    if tokio::time::timeout(CANCELLATION_GRACE, &mut current.task)
-                        .await
-                        .is_err()
-                    {
-                        current.task.abort();
-                    }
+                    let _ = await_synthesis_stop(current).await;
                 }
                 input_task.abort();
                 return Ok(());
@@ -309,19 +355,16 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                                 write_error(&mut stdout, &request.id, &error).await?;
                                 continue;
                             }
-                            let mut current = active.take().ok_or(ProtocolFailure::TaskFailed)?;
+                            let current = active.take().ok_or(ProtocolFailure::TaskFailed)?;
+                            let current_id = current.id.clone();
                             current.cancellation.cancel();
-                            if tokio::time::timeout(CANCELLATION_GRACE, &mut current.task)
-                                .await
-                                .is_err()
-                            {
-                                current.task.abort();
+                            if await_synthesis_stop(current).await.is_err() {
                                 input_task.abort();
                                 return Err(ProtocolFailure::CancellationStuck);
                             }
                             write_error(
                                 &mut stdout,
-                                &current.id,
+                                &current_id,
                                 &WireError::new("cancelled", "synthesis was cancelled"),
                             )
                             .await?;
@@ -410,8 +453,12 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                         .await?;
                         continue;
                     }
-                    match initialize(&request.params) {
+                    match initialize(&request.params, chosen_session) {
                         Ok(state) => {
+                            let (delivery_mode, audio_format) = match state.delivery {
+                                Delivery::Complete => ("complete", WAV_FORMAT),
+                                Delivery::Incremental => ("incremental", PCM_FORMAT),
+                            };
                             runtime = Some(state);
                             initialized = true;
                             write_result(
@@ -419,8 +466,8 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                                 &request.id,
                                 json!({
                                     "ready": true,
-                                    "delivery_mode": "complete",
-                                    "audio_format": WAV_FORMAT,
+                                    "delivery_mode": delivery_mode,
+                                    "audio_format": audio_format,
                                     "options_schema_version": 1
                                 }),
                             )
@@ -496,13 +543,27 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                             timeout: state.synthesis_timeout,
                         };
                         let task_cancellation = cancellation.clone();
+                        let (audio_sender, chunks) = tokio::sync::mpsc::channel(4);
                         let task = tokio::spawn(async move {
-                            http::synthesize(synthesis_config, params.text, task_cancellation).await
+                            http::synthesize(
+                                synthesis_config,
+                                params.text,
+                                task_cancellation,
+                                audio_sender,
+                            )
+                            .await
                         });
                         active = Some(ActiveSynthesis {
                             id: request.id,
                             cancellation,
                             cancellation_deadline: None,
+                            delivery: state.delivery,
+                            pcm_metadata: state.resolved.pcm_metadata,
+                            chunks,
+                            chunks_closed: false,
+                            began: false,
+                            sent_bytes: 0,
+                            sent_frames: 0,
                             task,
                         });
                     }
@@ -637,14 +698,14 @@ fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
                 "remove": false,
                 "voice_import": false
             },
-            "delivery_modes": ["complete"],
-            "audio_formats": [WAV_FORMAT],
+            "delivery_modes": ["incremental", "complete"],
+            "audio_formats": [PCM_FORMAT, WAV_FORMAT],
             "options_schema": options_schema()
         }),
     ))
 }
 
-fn initialize(params: &Value) -> Result<RuntimeState, WireError> {
+fn initialize(params: &Value, session: Session) -> Result<RuntimeState, WireError> {
     let params: InitializeParams = decode_params(params)?;
     let data_path = Path::new(&params.data_dir);
     let cache_path = Path::new(&params.cache_dir);
@@ -655,20 +716,6 @@ fn initialize(params: &Value) -> Result<RuntimeState, WireError> {
         return Err(WireError::new(
             "invalid_options",
             "data_dir and cache_dir must be different absolute paths",
-        ));
-    }
-    if !params
-        .accepted_delivery_modes
-        .iter()
-        .any(|mode| mode == "complete")
-        || !params
-            .accepted_audio_formats
-            .iter()
-            .any(|format| format == WAV_FORMAT)
-    {
-        return Err(WireError::new(
-            "invalid_options",
-            "the host must accept complete PCM16 WAV delivery",
         ));
     }
     validate_identifier("model ID", &params.selection.model_id)
@@ -713,11 +760,12 @@ fn initialize(params: &Value) -> Result<RuntimeState, WireError> {
             "synthesis timeout is too large for this platform",
         ));
     }
-    let options: ProviderOptions = serde_json::from_value(params.options)
+    let options: ProviderOptions = serde_json::from_value(params.options.clone())
         .map_err(|_| WireError::new("invalid_options", "provider options are invalid"))?;
     let resolved = options
         .validate_and_resolve()
         .map_err(|error| WireError::new("invalid_options", error.public_message()))?;
+    let delivery = negotiate_delivery(&resolved, &params, session)?;
 
     Ok(RuntimeState {
         resolved,
@@ -726,7 +774,61 @@ fn initialize(params: &Value) -> Result<RuntimeState, WireError> {
         max_text_code_points,
         max_audio_bytes,
         synthesis_timeout,
+        delivery,
     })
+}
+
+fn negotiate_delivery(
+    resolved: &ResolvedOptions,
+    params: &InitializeParams,
+    session: Session,
+) -> Result<Delivery, WireError> {
+    if session == Session::Management
+        && params
+            .accepted_delivery_modes
+            .iter()
+            .any(|mode| mode == "complete")
+        && params
+            .accepted_audio_formats
+            .iter()
+            .any(|format| format == WAV_FORMAT)
+    {
+        return Ok(Delivery::Complete);
+    }
+    match resolved.http_audio_format {
+        HttpAudioFormat::Wav
+            if params
+                .accepted_delivery_modes
+                .iter()
+                .any(|mode| mode == "complete")
+                && params
+                    .accepted_audio_formats
+                    .iter()
+                    .any(|format| format == WAV_FORMAT) =>
+        {
+            Ok(Delivery::Complete)
+        }
+        HttpAudioFormat::Pcm
+            if params
+                .accepted_delivery_modes
+                .iter()
+                .any(|mode| mode == "incremental")
+                && params
+                    .accepted_audio_formats
+                    .iter()
+                    .any(|format| format == PCM_FORMAT) =>
+        {
+            Ok(Delivery::Incremental)
+        }
+        HttpAudioFormat::Wav => Err(WireError::new(
+            "invalid_options",
+            "the host must accept complete PCM16 WAV delivery",
+        )),
+        HttpAudioFormat::Pcm => Err(WireError::new(
+            "invalid_options",
+            "the host must accept incremental raw PCM16 delivery",
+        )),
+    }
 }
 
 fn catalog_voices(params: &Value, state: &RuntimeState) -> Result<Value, WireError> {
@@ -824,29 +926,90 @@ fn is_management_method(method: &str) -> bool {
 
 async fn write_synthesis_outcome<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    id: &str,
+    active: ActiveSynthesis,
     outcome: Result<SynthesisOutput, SynthesisError>,
 ) -> Result<(), ProtocolFailure> {
     match outcome {
-        Ok(output) => {
+        Ok(SynthesisOutput::Complete { bytes, metadata })
+            if active.delivery == Delivery::Complete
+                && !active.began
+                && active.sent_bytes == 0
+                && active.sent_frames == 0 =>
+        {
             write_result(
                 writer,
-                id,
+                &active.id,
                 json!({
                     "audio": {
                         "format": WAV_FORMAT,
-                        "byte_length": output.bytes.len(),
-                        "sample_rate_hz": output.metadata.sample_rate_hz,
-                        "channels": output.metadata.channels
+                        "byte_length": bytes.len(),
+                        "sample_rate_hz": metadata.sample_rate_hz,
+                        "channels": metadata.channels
                     }
                 }),
             )
             .await?;
-            write_frame(writer, AUDIO_KIND, &output.bytes).await
+            write_frame(writer, AUDIO_KIND, &bytes).await
+        }
+        Ok(SynthesisOutput::Incremental {
+            byte_length,
+            frame_count,
+            metadata,
+        }) if active.delivery == Delivery::Incremental
+            && active.began
+            && active.sent_bytes == byte_length
+            && active.sent_frames == frame_count
+            && active.pcm_metadata == Some(metadata) =>
+        {
+            write_result(
+                writer,
+                &active.id,
+                json!({
+                    "audio": {
+                        "format": PCM_FORMAT,
+                        "byte_length": byte_length,
+                        "sample_rate_hz": metadata.sample_rate_hz,
+                        "channels": metadata.channels,
+                        "frame_count": frame_count
+                    }
+                }),
+            )
+            .await
+        }
+        Ok(_) => {
+            write_error(
+                writer,
+                &active.id,
+                &WireError::new(
+                    "synthesis_failed",
+                    "speech delivery produced inconsistent audio metadata or frame counts",
+                ),
+            )
+            .await
         }
         Err(error) => {
             let wire_error = WireError::new(error.protocol_code(), error.to_string());
-            write_error(writer, id, &wire_error).await
+            write_error(writer, &active.id, &wire_error).await
+        }
+    }
+}
+
+async fn await_synthesis_stop(mut active: ActiveSynthesis) -> Result<(), ProtocolFailure> {
+    let deadline = Instant::now() + CANCELLATION_GRACE;
+    loop {
+        tokio::select! {
+            chunk = active.chunks.recv(), if !active.chunks_closed => {
+                if chunk.is_none() {
+                    active.chunks_closed = true;
+                }
+            }
+            result = &mut active.task => {
+                return result.map(|_| ()).map_err(|_| ProtocolFailure::TaskFailed);
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                active.task.abort();
+                return Err(ProtocolFailure::CancellationStuck);
+            }
         }
     }
 }
@@ -936,6 +1099,18 @@ async fn write_error<W: AsyncWrite + Unpin>(
             "id": id,
             "error": {"code": error.code, "message": error.message}
         }),
+    )
+    .await
+}
+
+async fn write_event<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    event: &str,
+    params: Value,
+) -> Result<(), ProtocolFailure> {
+    write_control(
+        writer,
+        &json!({"kind": "event", "event": event, "params": params}),
     )
     .await
 }

@@ -33,8 +33,7 @@ smallest widely implemented subset.
 - Loopback-only operation by default.
 - Explicit opt-in and disclosure for remote HTTPS.
 - Bearer credentials referenced by environment-variable name.
-- Bounded complete-delivery WAV response converted directly to the UtterPipe
-  audio frame.
+- Bounded complete-delivery WAV or low-latency incremental raw PCM16.
 - Fast cancellation of the local HTTP request.
 - Configured voice manifest because OpenAI speech compatibility has no standard
   voice-list endpoint.
@@ -42,24 +41,22 @@ smallest widely implemented subset.
 ## 3. Non-goals
 
 - OpenAI Realtime, Chat Completions audio, transcription, or voice creation.
-- Incremental UtterPipe audio delivery in this provider's initial version.
 - `/v1/models` discovery as a source of truth.
 - Service installation, process supervision, model download, or health-specific
   vendor APIs.
 - Arbitrary request headers, arbitrary paths, per-call URLs, per-call models,
   per-call voices, custom CAs, insecure TLS, redirects, or proxy support.
 - Automatic retries of a potentially billable synthesis request.
-- Decoding or transcoding MP3, Opus, AAC, FLAC, or raw PCM responses.
+- Decoding or transcoding MP3, Opus, AAC, or FLAC responses.
 
 ## 4. Upstream contract and compatibility claim
 
-The provider sends:
+The provider always sends:
 
 ```http
 POST <base_url>/audio/speech
 Content-Type: application/json
 Authorization: Bearer <resolved secret>   # only when configured
-Accept: audio/wav
 ```
 
 ```json
@@ -67,19 +64,30 @@ Accept: audio/wav
   "model": "<initialized model_id>",
   "input": "<synthesis text>",
   "voice": "<initialized voice_id>",
-  "response_format": "wav"
+  "response_format": "<wav-or-pcm>"
 }
 ```
 
 When configured, `speed` and `instructions` are added. No other OpenAI or
 vendor-specific field is sent.
 
-Compatibility means an endpoint accepts this request and returns a complete
-PCM16 RIFF/WAVE body. It does not imply OpenAI model names, built-in voice names,
-pricing, retention, authentication, discovery, error shape, or service quality.
+With the default `http_audio_format = "wav"`, it sends `Accept: audio/wav`,
+requests `response_format: "wav"`, validates the complete PCM16 RIFF/WAVE body,
+and uses UtterPipe complete delivery.
 
-The official OpenAI API currently documents additional formats and fields.
-Those are intentionally outside the provider's required common subset.
+With `http_audio_format = "pcm"`, it sends `Accept:
+application/octet-stream`, requests `response_format: "pcm"`, and treats the
+body as headerless signed 16-bit little-endian samples for UtterPipe incremental
+delivery. The official OpenAI API documents raw PCM as 24 kHz signed 16-bit
+little-endian audio without a header. For exactly
+`https://api.openai.com/v1/audio/speech`, the provider therefore supplies the
+known 24 kHz mono metadata. An OpenAI-compatible endpoint must explicitly
+configure its PCM rate and channel count because the body cannot declare them.
+
+Compatibility means an endpoint implements the selected branch of this
+contract. It does not imply OpenAI model names, built-in voice names, pricing,
+retention, authentication, discovery, error shape, or service quality. All
+other official formats and fields remain outside the required common subset.
 
 ## 5. Technology choice
 
@@ -155,8 +163,11 @@ Hello capability and delivery declaration:
     "remove": false,
     "voice_import": false
   },
-  "delivery_modes": ["complete"],
-  "audio_formats": ["audio/wav;codec=pcm_s16le"]
+  "delivery_modes": ["incremental", "complete"],
+  "audio_formats": [
+    "audio/pcm;codec=pcm_s16le",
+    "audio/wav;codec=pcm_s16le"
+  ]
 }
 ```
 
@@ -173,6 +184,9 @@ The complete v1 options table is:
 | --- | --- | --- | --- | --- |
 | `base_url` | string | yes | — | Absolute URL ending at an API root such as `http://127.0.0.1:7788/v1`; no credentials, query, or fragment |
 | `transport` | string enum | no | `loopback_http` | `loopback_http` or `remote_https` |
+| `http_audio_format` | string enum | no | `wav` | `wav` selects complete delivery; `pcm` selects incremental raw PCM16 |
+| `pcm_sample_rate_hz` | integer | conditional | official PCM: `24000` | `8000..96000`; both PCM metadata fields are required on compatible endpoints and forbidden in WAV mode |
+| `pcm_channels` | integer | conditional | official PCM: `1` | `1` or `2`; both PCM metadata fields are required on compatible endpoints and forbidden in WAV mode |
 | `api_key_env` | string | no | omitted | Environment-variable name matching `[A-Z_][A-Z0-9_]{0,127}` |
 | `speed` | finite number | no | omitted | `0.25..4.0`; sent only when configured |
 | `instructions` | string | no | omitted | 1–2048 Unicode scalar values; sent only when configured |
@@ -286,8 +300,12 @@ outside this provider and performs no mutation.
 ## 13. Runtime initialization and health
 
 Initialization validates options, endpoint policy, credential availability,
-model/voice IDs, and accepted complete PCM16 WAV delivery. It creates an HTTP
-client but does not resolve DNS, connect, or send a request.
+model/voice IDs, and host acceptance of the delivery/format selected by
+`http_audio_format`. It chooses complete PCM16 WAV or incremental raw PCM16 and
+creates an HTTP client, but does not resolve DNS, connect, or send a request.
+This selection is mandatory for runtime sessions. A management session performs
+no synthesis and may negotiate the host's complete PCM16 WAV pair independently
+so validation and catalog operations do not require an incremental consumer.
 
 `runtime.health` reports local client/configuration readiness only. It never
 calls the endpoint and never incurs billing.
@@ -299,29 +317,39 @@ exists and does not synthesize a test phrase.
 
 ## 14. Synthesis
 
-For each UtterPipe `synthesis.start`, the provider uses complete delivery and:
+For each UtterPipe `synthesis.start`, the provider:
 
 1. validates at most 4,096 Unicode scalar values and the host's lower negotiated
    limit;
 2. creates the fixed JSON request from initialized state;
-3. sets `Content-Type: application/json` and `Accept: audio/wav`;
+3. sets `Content-Type: application/json` and the selected `Accept` value;
 4. applies a 5-second connect timeout and the host-negotiated total synthesis
    deadline;
 5. sends exactly one HTTP POST without retry;
 6. rejects redirects;
 7. requires a 2xx response;
 8. rejects a declared `Content-Length` above the negotiated audio limit;
-9. reads incrementally up to `max_audio_bytes + 1`, then errors if oversized;
-10. validates RIFF/WAVE PCM16 structure, channels, sample rate, internal sizes,
-    and decoded duration before returning it as the UtterPipe audio frame. A
-    complete bounded body may use paired `0xFFFFFFFF` RIFF and `data` length
-    sentinels emitted by streaming speech endpoints; the provider derives and
-    writes the final exact lengths before emitting the UtterPipe audio frame,
-    while still enforcing sample-frame alignment. A lone sentinel or any other
-    size mismatch is rejected.
+9. enforces the cumulative byte limit while reading the response.
 
-The provider does not transcode. A server that ignores `response_format: "wav"`
-or returns compressed/non-PCM WAV is incompatible with provider v1.
+In WAV mode, it validates RIFF/WAVE PCM16 structure, channels, sample rate,
+internal sizes, and decoded duration before returning one complete UtterPipe
+audio frame. A complete bounded body may use paired `0xFFFFFFFF` RIFF and
+`data` length sentinels emitted by streaming speech endpoints; the provider
+derives and writes exact lengths before emitting it. A lone sentinel or any
+other size mismatch is rejected.
+
+In PCM mode, it emits `synthesis.audio_begin` immediately before the first
+samples and streams consecutive UtterPipe audio frames before the HTTP body is
+complete. It retains only an incomplete sample frame between HTTP chunks,
+splits output into aligned frames no larger than 1 MiB, and uses a bounded
+four-frame channel so pipe playback backpressure reaches the network reader.
+Every frame is aligned to `channels * 2` bytes. An empty response or incomplete
+final sample frame is `synthesis_failed`; the terminal response reports exact
+cumulative byte and frame counts and is followed by no audio.
+
+The provider does not transcode. A server that ignores the selected
+`response_format`, returns compressed/non-PCM WAV in WAV mode, or returns PCM
+with metadata different from the configured contract is incompatible.
 
 HTTP response bodies are never written to disk. Error bodies are drained only
 up to 64 KiB and are not copied into diagnostics because a service may echo the
@@ -366,7 +394,7 @@ no subprocesses.
 | HTTP 408 or 429 | `network_error` |
 | Other non-2xx | `synthesis_failed` |
 | Declared/read body too large | `output_too_large` |
-| Wrong/truncated/invalid WAV | `synthesis_failed` |
+| Wrong/truncated/invalid WAV or unaligned/empty PCM | `synthesis_failed` |
 | Cancellation | `cancelled` |
 
 Messages include no response body, request JSON, spoken text, credential, or
@@ -439,6 +467,8 @@ addition to common provider conformance:
 - exact minimal JSON body and optional-field omission;
 - 4,096-code-point boundary and Unicode round trip;
 - 2xx WAV, chunked WAV, absent/incorrect Content-Length;
+- PCM first-frame delivery before HTTP completion, arbitrary HTTP chunk
+  boundaries, sample alignment, cumulative counts, and bounded frame sizes;
 - compressed WAV, MP3, malformed RIFF, trailing/truncated body, and oversized
   output rejection;
 - connect, header, stalled-body, and total timeouts;
@@ -456,10 +486,10 @@ addition to common provider conformance:
 
 ## 21. Accepted project decisions
 
-Local implementation uses the provisional UtterPipe prefix, Apache-2.0, and
-mandatory complete PCM16 WAV delivery. This provider advertises only `complete`
-in its initial version; Protocol v1 incremental delivery remains available to
-providers whose upstream contracts genuinely expose audio during generation.
+Local implementation uses the provisional UtterPipe prefix and Apache-2.0. WAV
+remains the default complete-delivery compatibility path; explicit PCM mode
+uses genuine incremental delivery because the upstream response exposes raw
+samples while generation is still in progress.
 
 No OpenAI API key or paid integration test is required for the first
 implementation. Optional official-endpoint tests, if later added, must be
