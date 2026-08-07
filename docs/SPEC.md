@@ -33,7 +33,7 @@ smallest widely implemented subset.
 - Exact configured endpoint/model/voice; synthesis cannot redirect them.
 - Loopback-only operation by default.
 - Explicit opt-in and disclosure for remote HTTPS.
-- Bearer credentials referenced by environment-variable name.
+- Optional Bearer credential supplied as a provider option.
 - Bounded complete WAV, incremental raw PCM16, or complete/incremental native
   MP3, Ogg Opus, AAC, and FLAC relay.
 - Fast cancellation of the local HTTP request.
@@ -203,7 +203,7 @@ The complete v1 options table is:
 | `http_audio_format` | string enum | no | `wav` | `wav`, `pcm`, `mp3`, `opus`, `aac`, or `flac`; encoded formats support complete and incremental delivery |
 | `pcm_sample_rate_hz` | integer | conditional | official PCM: `24000` | `8000..96000`; both PCM metadata fields are required in PCM mode and forbidden otherwise |
 | `pcm_channels` | integer | conditional | official PCM: `1` | `1` or `2`; both PCM metadata fields are required in PCM mode and forbidden otherwise |
-| `api_key_env` | string | no | omitted | Environment-variable name matching `[A-Z_][A-Z0-9_]{0,127}` |
+| `api_key` | string | no | omitted | 1–4096 code points with no Unicode control characters |
 | `speed` | finite number | no | omitted | `0.25..4.0`; sent only when configured |
 | `instructions` | string | no | omitted | 1–2048 Unicode scalar values; sent only when configured |
 | `voices` | array of tables | no | empty | Configured discovery manifest defined below; maximum 256 |
@@ -269,20 +269,19 @@ explicit direct `doctor --network` command.
 
 ## 10. Credentials
 
-When `api_key_env` is configured, the provider reads that variable during
-session initialization. A missing or empty value is `invalid_options`. The
-value is held in memory only and sent as an HTTP Bearer credential.
+When `api_key` is configured, the provider validates it during session
+initialization, holds owned copies in zeroizing memory, and sends it as an HTTP
+Bearer credential. An empty, oversized, or control-containing value is
+`invalid_options`.
 
-The variable name may appear in diagnostics; its value may not. The secret is
-never returned through protocol messages, stored in provider data/cache, placed
-in arguments, or written to stderr.
+The secret necessarily exists in the host configuration and initialization
+frame. The provider never returns it through protocol messages, stores it in
+provider data/cache, places it in process arguments, or writes it to stderr.
+Hosts are responsible for protecting any configuration file that contains it.
 
-When `api_key_env` is omitted, no `Authorization` header is sent. Arbitrary
-headers and credentials embedded in the URL are rejected.
-
-The provider consumes only the named credential variable plus OS variables
-required by networking/TLS. It does not interpret OpenAI SDK environment
-variables implicitly.
+When `api_key` is omitted, no `Authorization` header is sent. Arbitrary headers
+and credentials embedded in the URL are rejected. The provider does not
+interpret OpenAI SDK environment variables implicitly.
 
 ## 11. Model and voice mapping
 
@@ -315,7 +314,7 @@ outside this provider and performs no mutation.
 
 ## 13. Runtime initialization and health
 
-Initialization validates options, endpoint policy, credential availability,
+Initialization validates options, endpoint policy, the optional credential,
 model/voice IDs, and host acceptance of the delivery/format selected by
 `http_audio_format`. WAV selects complete delivery, PCM selects incremental
 delivery, and MP3/Opus/AAC/FLAC select the host's first accepted delivery
@@ -415,7 +414,7 @@ no subprocesses.
 
 | Condition | UtterPipe error |
 | --- | --- |
-| Invalid URL/options/credential reference | `invalid_options` |
+| Invalid URL/options/credential | `invalid_options` |
 | DNS/connect/TLS/HTTP transport failure | `network_error` |
 | Total deadline | `timeout` |
 | HTTP 401 or 403 | `engine_unavailable` with authentication/authorization message |
@@ -441,10 +440,11 @@ utterpipe-openai-http voices --voice <ID> [--voice <ID> ...]
 utterpipe-openai-http protocol --stdio
 ```
 
-The direct CLI cannot read host-specific configuration, accepts no provider configuration
-file of its own, and persists no settings. Non-secret diagnostic inputs may be
-supplied as explicit flags; credentials remain environment references. Existing
-files are never modified.
+The direct CLI cannot read host-specific configuration, accepts no provider
+configuration file of its own, and persists no settings. Non-secret diagnostic
+inputs may be supplied as explicit flags; the API key is accepted only through
+protocol initialization and never as a process argument. Existing files are
+never modified.
 
 `info` requires no config and prints identity/version/capabilities. `doctor` and
 `voices` call the same internal validation/catalog functions as protocol mode.
@@ -458,8 +458,8 @@ flag or multi-level logging interface in version 0.1.
 
 Current process tests verify that returned control errors omit Bearer values,
 spoken text, and echoed HTTP error bodies. Before public release, the same
-matrix must inspect bounded stderr and cover credential-variable names,
-endpoint authorities, Rust error chains, and panic output. Any future diagnostic
+matrix must inspect bounded stderr and cover credential values, endpoint
+authorities, Rust error chains, and panic output. Any future diagnostic
 levels must remain single-line and timestamp-free by default. Backtraces must
 remain disabled unless an explicit developer-only mode can preserve the same
 redaction guarantees.

@@ -61,14 +61,16 @@ verifier.
 ```text
 utterpipe-openai-http info
 utterpipe-openai-http doctor --base-url http://127.0.0.1:7788/v1
-utterpipe-openai-http doctor --base-url https://api.openai.com/v1 --transport remote_https --http-audio-format pcm --api-key-env OPENAI_TTS_API_KEY
+utterpipe-openai-http doctor --base-url https://api.openai.com/v1 --transport remote_https --http-audio-format pcm
 utterpipe-openai-http voices --voice alloy --voice nova
 utterpipe-openai-http protocol --stdio
 ```
 
-`doctor` validates endpoint policy, options, and a configured credential
-environment variable without accessing the network. `doctor --network` explains
-that protocol v1 has no portable non-billable probe and still sends no request.
+`doctor` validates endpoint policy and non-secret options without accessing the
+network. `doctor --network` explains that protocol v1 has no portable
+non-billable probe and still sends no request. Credentials are accepted only as
+provider options during protocol initialization, keeping them out of process
+arguments.
 
 `protocol --stdio` is the machine entry point. Standard output is reserved for
 UtterPipe frames; diagnostics use standard error.
@@ -84,7 +86,7 @@ An UtterPipe host supplies options during `session.initialize`:
   "http_audio_format": "pcm",
   "pcm_sample_rate_hz": 24000,
   "pcm_channels": 1,
-  "api_key_env": "MY_TTS_API_KEY",
+  "api_key": "replace-with-service-api-key",
   "speed": 1.05,
   "instructions": "Speak calmly.",
   "voices": [
@@ -110,10 +112,11 @@ This keeps the provider small and avoids duplicate codec work. Encoded modes
 omit PCM metadata because their streams are self-describing. A host that cannot
 decode one of these formats simply omits it from negotiation.
 
-When `api_key_env` is present, only the environment-variable name is configured.
-The provider resolves the value at initialization, sends it as a Bearer token,
-and never reports or persists it. Do not place an API key directly in a URL,
-command argument, TOML field, or voice manifest.
+When `api_key` is present and non-empty, the provider sends it as a Bearer token.
+It redacts the value from diagnostics, holds owned copies in zeroizing memory,
+and never reports or persists it. When omitted, no `Authorization` header is
+sent. Keep the host configuration containing the key private; do not place it
+in a URL, command argument, or voice manifest.
 
 The voice list is a configured display manifest. OpenAI-compatible speech APIs
 do not define portable voice discovery; the initialized voice ID is always
@@ -134,22 +137,20 @@ backend = "utterpipe-openai-http"
 model_id = "gpt-4o-mini-tts"
 voice_id = "coral"
 maximum_characters = 500
-provider_environment = ["OPENAI_TTS_API_KEY"]
 
 [tts.provider_options]
 base_url = "https://api.openai.com/v1"
 transport = "remote_https"
 http_audio_format = "pcm"
-api_key_env = "OPENAI_TTS_API_KEY"
+api_key = "replace-with-service-api-key"
 instructions = "Speak clearly and naturally."
 voices = [{ id = "coral", name = "Coral", languages = ["en"] }]
 ```
 
-The variable named by `api_key_env` must also be allowlisted in
-`provider_environment`; Agent Speak passes its value from the launching MCP
-host's environment and does not load `.env` files. PCM is raw 24 kHz signed
-16-bit little-endian audio for this endpoint and allows incremental playback.
-See Agent Speak's complete
+Agent Speak passes `provider_options` directly during provider initialization.
+The profile therefore contains the API key in plaintext and should be readable
+only by its user. PCM is raw 24 kHz signed 16-bit little-endian audio for this
+endpoint and allows incremental playback. See Agent Speak's complete
 [`openai-http-provider.toml`](https://github.com/4piu/agent-speak/blob/master/examples/openai-http-provider.toml)
 example and OpenAI's official
 [text-to-speech guide](https://developers.openai.com/api/docs/guides/text-to-speech).

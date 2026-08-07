@@ -16,7 +16,7 @@ struct Cli {
 enum Command {
     /// Print provider identity and capabilities.
     Info,
-    /// Validate endpoint policy and local credentials without using the network.
+    /// Validate endpoint policy and non-secret options without using the network.
     Doctor {
         #[arg(long)]
         base_url: String,
@@ -28,8 +28,6 @@ enum Command {
         pcm_sample_rate_hz: Option<u32>,
         #[arg(long)]
         pcm_channels: Option<u16>,
-        #[arg(long)]
-        api_key_env: Option<String>,
         #[arg(long)]
         speed: Option<f64>,
         #[arg(long)]
@@ -122,7 +120,6 @@ async fn run() -> Result<(), String> {
             http_audio_format,
             pcm_sample_rate_hz,
             pcm_channels,
-            api_key_env,
             speed,
             instructions,
             network,
@@ -133,7 +130,7 @@ async fn run() -> Result<(), String> {
                 http_audio_format: http_audio_format.into(),
                 pcm_sample_rate_hz,
                 pcm_channels,
-                api_key_env,
+                api_key: None,
                 speed,
                 instructions,
                 voices: Vec::new(),

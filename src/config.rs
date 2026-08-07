@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    fmt,
     net::{IpAddr, Ipv4Addr},
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -66,7 +67,7 @@ pub struct ProviderOptions {
         deserialize_with = "optional_non_null",
         skip_serializing_if = "Option::is_none"
     )]
-    pub api_key_env: Option<String>,
+    pub api_key: Option<SecretString>,
     #[serde(
         default,
         deserialize_with = "optional_non_null",
@@ -81,6 +82,28 @@ pub struct ProviderOptions {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voices: Vec<VoiceOption>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct SecretString(Zeroizing<String>);
+
+impl SecretString {
+    #[must_use]
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -115,7 +138,7 @@ where
 pub struct ResolvedOptions {
     pub endpoint: Url,
     pub client: reqwest::Client,
-    pub api_key: Option<Arc<Zeroizing<String>>>,
+    pub api_key: Option<Arc<SecretString>>,
     pub http_audio_format: HttpAudioFormat,
     pub pcm_metadata: Option<PcmMetadata>,
     pub speed: Option<f64>,
@@ -146,8 +169,8 @@ impl ProviderOptions {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] for an unknown/invalid option, unsafe endpoint, missing
-    /// configured credential, or HTTP-client initialization failure.
+    /// Returns [`ConfigError`] for an unknown/invalid option, unsafe endpoint,
+    /// invalid credential, or HTTP-client initialization failure.
     pub fn validate_and_resolve(&self) -> Result<ResolvedOptions, ConfigError> {
         let endpoint = validate_endpoint(&self.base_url, self.transport)?;
         let pcm_metadata = self.resolve_pcm_metadata(&endpoint)?;
@@ -169,24 +192,10 @@ impl ProviderOptions {
         }
         validate_voice_options(&self.voices)?;
 
-        let api_key = match &self.api_key_env {
-            Some(name) => {
-                if !is_environment_name(name) {
-                    return Err(ConfigError::Invalid(
-                        "api_key_env must be an uppercase environment-variable name",
-                    ));
-                }
-                let value = std::env::var(name).map_err(|_| {
-                    ConfigError::InvalidOwned(format!(
-                        "credential environment variable {name} is missing or is not Unicode"
-                    ))
-                })?;
-                if value.is_empty() {
-                    return Err(ConfigError::InvalidOwned(format!(
-                        "credential environment variable {name} is empty"
-                    )));
-                }
-                Some(Arc::new(Zeroizing::new(value)))
+        let api_key = match &self.api_key {
+            Some(value) => {
+                validate_text_field("api_key", value.as_str(), 1, 4_096)?;
+                Some(Arc::new(value.clone()))
             }
             None => None,
         };
@@ -358,16 +367,6 @@ fn validate_text_field(
     Ok(())
 }
 
-fn is_environment_name(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    (1..=128).contains(&bytes.len())
-        && matches!(bytes.first(), Some(b'A'..=b'Z' | b'_'))
-        && bytes
-            .iter()
-            .skip(1)
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_')
-}
-
 fn is_language_tag(value: &str) -> bool {
     let mut parts = value.split('-');
     let Some(first) = parts.next() else {
@@ -481,7 +480,7 @@ pub fn options_schema() -> Value {
             "http_audio_format": {"enum": ["wav", "pcm", "mp3", "opus", "aac", "flac"], "default": "wav"},
             "pcm_sample_rate_hz": {"type": "integer", "minimum": 8000, "maximum": 96000},
             "pcm_channels": {"type": "integer", "minimum": 1, "maximum": 2},
-            "api_key_env": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]{0,127}$"},
+            "api_key": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
             "speed": {"type": "number", "minimum": 0.25, "maximum": 4.0},
             "instructions": {"type": "string", "minLength": 1, "maxLength": 2048},
             "voices": {
@@ -511,7 +510,7 @@ mod tests {
             http_audio_format: HttpAudioFormat::Wav,
             pcm_sample_rate_hz: None,
             pcm_channels: None,
-            api_key_env: None,
+            api_key: None,
             speed: None,
             instructions: None,
             voices: Vec::new(),
@@ -575,7 +574,7 @@ mod tests {
         assert!(error.is_err());
 
         for value in [
-            json!({"base_url":"http://127.0.0.1/v1", "api_key_env":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "api_key":null}),
             json!({"base_url":"http://127.0.0.1/v1", "speed":null}),
             json!({"base_url":"http://127.0.0.1/v1", "instructions":null}),
             json!({"base_url":"http://127.0.0.1/v1", "pcm_sample_rate_hz":null}),
@@ -591,6 +590,31 @@ mod tests {
             "voices": [{"id": "voice", "unknown": true}]
         }));
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn direct_api_key_is_optional_validated_and_debug_redacted() {
+        const SECRET: &str = "extremely-secret-test-token";
+        let mut options = options("https://api.openai.com/v1", Transport::RemoteHttps);
+        assert!(options.validate_and_resolve().unwrap().api_key.is_none());
+
+        options.api_key = Some(SecretString::new(SECRET.to_owned()));
+        let rendered = format!("{options:?}");
+        assert!(!rendered.contains(SECRET));
+        assert_eq!(
+            options
+                .validate_and_resolve()
+                .unwrap()
+                .api_key
+                .unwrap()
+                .as_str(),
+            SECRET
+        );
+
+        options.api_key = Some(SecretString::new(String::new()));
+        assert!(options.validate_and_resolve().is_err());
+        options.api_key = Some(SecretString::new("bad\nkey".to_owned()));
+        assert!(options.validate_and_resolve().is_err());
     }
 
     #[test]

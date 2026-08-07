@@ -21,19 +21,12 @@ struct ProviderProcess {
 
 impl ProviderProcess {
     fn spawn() -> Self {
-        Self::spawn_with_environment(None)
-    }
-
-    fn spawn_with_environment(environment: Option<(&str, &str)>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_utterpipe-openai-http"));
         command
             .args(["protocol", "--stdio"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some((name, value)) = environment {
-            command.env(name, value);
-        }
         let mut child = command.spawn().expect("spawn provider");
         Self {
             stdin: child.stdin.take().expect("provider stdin"),
@@ -780,7 +773,7 @@ fn credential_and_server_error_body_are_redacted_without_retry() {
     });
 
     let temp = TempDir::new().unwrap();
-    let mut provider = ProviderProcess::spawn_with_environment(Some(("TEST_TTS_KEY", SECRET)));
+    let mut provider = ProviderProcess::spawn();
     provider.hello("runtime");
     provider.request(
         "init",
@@ -791,7 +784,7 @@ fn credential_and_server_error_body_are_redacted_without_retry() {
             "options": {
                 "base_url": format!("http://{address}/v1"),
                 "transport": "loopback_http",
-                "api_key_env": "TEST_TTS_KEY"
+                "api_key": SECRET
             },
             "selection": {"model_id": "mock-model", "voice_id": "mock-voice"},
             "limits": {
