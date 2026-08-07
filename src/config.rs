@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     fmt,
     net::{IpAddr, Ipv4Addr},
     path::{Component, Path, PathBuf},
@@ -13,8 +12,6 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use url::{Host, Url};
 use zeroize::Zeroizing;
-
-const MAX_VOICES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,10 +43,10 @@ pub struct PcmMetadata {
 #[serde(deny_unknown_fields)]
 pub struct ProviderOptions {
     pub base_url: String,
+    pub model: String,
+    pub voice: String,
     #[serde(default)]
     pub transport: Transport,
-    #[serde(default)]
-    pub http_audio_format: HttpAudioFormat,
     #[serde(
         default,
         deserialize_with = "optional_non_null",
@@ -80,8 +77,38 @@ pub struct ProviderOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub instructions: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub voices: Vec<VoiceOption>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementOptions {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub base_url: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub voice: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub transport: Option<Transport>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub pcm_sample_rate_hz: Option<u32>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub pcm_channels: Option<u16>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub api_key: Option<SecretString>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub speed: Option<f64>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub instructions: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UtteranceOptions {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub speed: Option<f64>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -106,26 +133,6 @@ impl fmt::Debug for SecretString {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct VoiceOption {
-    pub id: String,
-    #[serde(
-        default,
-        deserialize_with = "optional_non_null",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub languages: Vec<String>,
-    #[serde(
-        default,
-        deserialize_with = "optional_non_null",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub description: Option<String>,
-}
-
 fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -139,11 +146,11 @@ pub struct ResolvedOptions {
     pub endpoint: Url,
     pub client: reqwest::Client,
     pub api_key: Option<Arc<SecretString>>,
-    pub http_audio_format: HttpAudioFormat,
+    pub model: String,
+    pub voice: String,
     pub pcm_metadata: Option<PcmMetadata>,
     pub speed: Option<f64>,
     pub instructions: Option<String>,
-    pub voices: Vec<VoiceOption>,
 }
 
 #[derive(Debug, Error)]
@@ -174,6 +181,8 @@ impl ProviderOptions {
     pub fn validate_and_resolve(&self) -> Result<ResolvedOptions, ConfigError> {
         let endpoint = validate_endpoint(&self.base_url, self.transport)?;
         let pcm_metadata = self.resolve_pcm_metadata(&endpoint)?;
+        validate_identifier("model", &self.model)?;
+        validate_identifier("voice", &self.voice)?;
 
         if let Some(speed) = self.speed
             && (!speed.is_finite() || !(0.25..=4.0).contains(&speed))
@@ -183,15 +192,8 @@ impl ProviderOptions {
             ));
         }
         if let Some(instructions) = &self.instructions {
-            let length = instructions.chars().count();
-            if !(1..=2_048).contains(&length) {
-                return Err(ConfigError::Invalid(
-                    "instructions must contain 1–2048 code points",
-                ));
-            }
+            validate_text_field("instructions", instructions, 1, 2_048)?;
         }
-        validate_voice_options(&self.voices)?;
-
         let api_key = match &self.api_key {
             Some(value) => {
                 validate_text_field("api_key", value.as_str(), 1, 4_096)?;
@@ -212,53 +214,131 @@ impl ProviderOptions {
             endpoint,
             client,
             api_key,
-            http_audio_format: self.http_audio_format,
+            model: self.model.clone(),
+            voice: self.voice.clone(),
             pcm_metadata,
             speed: self.speed,
             instructions: self.instructions.clone(),
-            voices: self.voices.clone(),
         })
     }
 
     fn resolve_pcm_metadata(&self, endpoint: &Url) -> Result<Option<PcmMetadata>, ConfigError> {
-        match self.http_audio_format {
-            HttpAudioFormat::Wav
-            | HttpAudioFormat::Mp3
-            | HttpAudioFormat::Opus
-            | HttpAudioFormat::Aac
-            | HttpAudioFormat::Flac => {
-                if self.pcm_sample_rate_hz.is_some() || self.pcm_channels.is_some() {
-                    return Err(ConfigError::Invalid(
-                        "pcm_sample_rate_hz and pcm_channels require http_audio_format = pcm",
-                    ));
-                }
-                Ok(None)
+        let metadata = match (self.pcm_sample_rate_hz, self.pcm_channels) {
+            (Some(sample_rate_hz), Some(channels)) => Some((sample_rate_hz, channels)),
+            (None, None) if is_official_openai_speech_endpoint(endpoint) => Some((24_000, 1)),
+            (None, None) => None,
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "pcm_sample_rate_hz and pcm_channels must be configured together",
+                ));
             }
-            HttpAudioFormat::Pcm => {
-                let (sample_rate_hz, channels) = match (self.pcm_sample_rate_hz, self.pcm_channels)
-                {
-                    (Some(sample_rate_hz), Some(channels)) => (sample_rate_hz, channels),
-                    (None, None) if is_official_openai_speech_endpoint(endpoint) => (24_000, 1),
-                    _ => {
-                        return Err(ConfigError::Invalid(
-                            "pcm_sample_rate_hz and pcm_channels are both required for PCM on OpenAI-compatible endpoints",
-                        ));
-                    }
-                };
-                if !(8_000..=96_000).contains(&sample_rate_hz) {
-                    return Err(ConfigError::Invalid(
-                        "pcm_sample_rate_hz must be from 8000 through 96000",
-                    ));
-                }
-                if !(1..=2).contains(&channels) {
-                    return Err(ConfigError::Invalid("pcm_channels must be 1 or 2"));
-                }
-                Ok(Some(PcmMetadata {
-                    sample_rate_hz,
-                    channels,
-                }))
+        };
+        let Some((sample_rate_hz, channels)) = metadata else {
+            return Ok(None);
+        };
+        if !(8_000..=96_000).contains(&sample_rate_hz) {
+            return Err(ConfigError::Invalid(
+                "pcm_sample_rate_hz must be from 8000 through 96000",
+            ));
+        }
+        if !(1..=2).contains(&channels) {
+            return Err(ConfigError::Invalid("pcm_channels must be 1 or 2"));
+        }
+        Ok(Some(PcmMetadata {
+            sample_rate_hz,
+            channels,
+        }))
+    }
+}
+
+impl ManagementOptions {
+    #[must_use]
+    pub fn missing_required_options(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.base_url.is_none() {
+            missing.push("base_url");
+        }
+        if self.model.is_none() {
+            missing.push("model");
+        }
+        if self.voice.is_none() {
+            missing.push("voice");
+        }
+        missing
+    }
+
+    /// Validate every supplied option without requiring a complete runtime configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when any supplied value is invalid.
+    pub fn validate_partial(&self) -> Result<(), ConfigError> {
+        if let Some(model) = &self.model {
+            validate_identifier("model", model)?;
+        }
+        if let Some(voice) = &self.voice {
+            validate_identifier("voice", voice)?;
+        }
+        if let Some(speed) = self.speed
+            && (!speed.is_finite() || !(0.25..=4.0).contains(&speed))
+        {
+            return Err(ConfigError::Invalid(
+                "speed must be a finite number from 0.25 through 4.0",
+            ));
+        }
+        if let Some(instructions) = &self.instructions {
+            validate_text_field("instructions", instructions, 1, 2_048)?;
+        }
+        if let Some(api_key) = &self.api_key {
+            validate_text_field("api_key", api_key.as_str(), 1, 4_096)?;
+        }
+        if self.pcm_sample_rate_hz.is_some() != self.pcm_channels.is_some() {
+            return Err(ConfigError::Invalid(
+                "pcm_sample_rate_hz and pcm_channels must be configured together",
+            ));
+        }
+        if let Some(sample_rate_hz) = self.pcm_sample_rate_hz
+            && !(8_000..=96_000).contains(&sample_rate_hz)
+        {
+            return Err(ConfigError::Invalid(
+                "pcm_sample_rate_hz must be from 8000 through 96000",
+            ));
+        }
+        if let Some(channels) = self.pcm_channels
+            && !(1..=2).contains(&channels)
+        {
+            return Err(ConfigError::Invalid("pcm_channels must be 1 or 2"));
+        }
+        if let Some(base_url) = &self.base_url {
+            validate_endpoint(base_url, self.transport.unwrap_or_default())?;
+        }
+        Ok(())
+    }
+}
+
+impl UtteranceOptions {
+    /// Validate values supplied for one synthesis request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when an option is outside its advertised schema.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(speed) = self.speed
+            && (!speed.is_finite() || !(0.25..=4.0).contains(&speed))
+        {
+            return Err(ConfigError::Invalid(
+                "speed must be a finite number from 0.25 through 4.0",
+            ));
+        }
+        if let Some(instructions) = &self.instructions {
+            let length = instructions.chars().count();
+            if !(1..=2_048).contains(&length) {
+                return Err(ConfigError::Invalid(
+                    "instructions must contain 1–2048 code points",
+                ));
             }
         }
+        Ok(())
     }
 }
 
@@ -267,52 +347,6 @@ fn is_official_openai_speech_endpoint(endpoint: &Url) -> bool {
         && endpoint.host_str() == Some("api.openai.com")
         && endpoint.port_or_known_default() == Some(443)
         && endpoint.path() == "/v1/audio/speech"
-}
-
-/// Validate a configured voice manifest without initializing HTTP state.
-///
-/// # Errors
-///
-/// Returns [`ConfigError`] for duplicate, malformed, or oversized entries.
-pub fn validate_voice_options(voices: &[VoiceOption]) -> Result<(), ConfigError> {
-    if voices.len() > MAX_VOICES {
-        return Err(ConfigError::Invalid(
-            "voices may contain at most 256 entries",
-        ));
-    }
-    let mut ids = HashSet::new();
-    for voice in voices {
-        validate_identifier("voice ID", &voice.id)?;
-        if !ids.insert(&voice.id) {
-            return Err(ConfigError::Invalid("voice IDs must be unique"));
-        }
-        if let Some(name) = &voice.name {
-            validate_text_field("voice name", name, 1, 256)?;
-        }
-        if voice.languages.len() > 32 {
-            return Err(ConfigError::Invalid(
-                "a voice may declare at most 32 languages",
-            ));
-        }
-        let mut languages = HashSet::new();
-        for language in &voice.languages {
-            if !is_language_tag(language) {
-                return Err(ConfigError::Invalid(
-                    "voice languages must be BCP-47-like display tags",
-                ));
-            }
-            if !languages.insert(language) {
-                return Err(ConfigError::Invalid(
-                    "voice languages must be unique within an entry",
-                ));
-            }
-        }
-        if let Some(description) = &voice.description {
-            validate_text_field("voice description", description, 0, 512)?;
-        }
-    }
-
-    Ok(())
 }
 
 /// Validate a model or voice identifier.
@@ -326,14 +360,10 @@ pub fn validate_identifier(label: &str, value: &str) -> Result<(), ConfigError> 
 }
 
 #[must_use]
-pub(crate) fn paths_are_equivalent(first: &Path, second: &Path) -> bool {
-    if first == second || normalize_absolute_path(first) == normalize_absolute_path(second) {
-        return true;
-    }
-    match (std::fs::canonicalize(first), std::fs::canonicalize(second)) {
-        (Ok(first), Ok(second)) => first == second,
-        _ => false,
-    }
+pub(crate) fn paths_overlap(first: &Path, second: &Path) -> bool {
+    let first = std::fs::canonicalize(first).unwrap_or_else(|_| normalize_absolute_path(first));
+    let second = std::fs::canonicalize(second).unwrap_or_else(|_| normalize_absolute_path(second));
+    first == second || first.starts_with(&second) || second.starts_with(&first)
 }
 
 fn normalize_absolute_path(path: &Path) -> PathBuf {
@@ -367,20 +397,8 @@ fn validate_text_field(
     Ok(())
 }
 
-fn is_language_tag(value: &str) -> bool {
-    let mut parts = value.split('-');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if !(2..=8).contains(&first.len()) || !first.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-        return false;
-    }
-    parts.all(|part| {
-        (1..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    })
-}
-
 fn validate_endpoint(raw: &str, transport: Transport) -> Result<Url, ConfigError> {
+    validate_text_field("base_url", raw, 1, 2_048)?;
     reject_raw_dot_segments(raw)?;
     let mut url =
         Url::parse(raw).map_err(|_| ConfigError::Invalid("base_url is not a valid URL"))?;
@@ -468,31 +486,71 @@ fn reject_raw_dot_segments(raw: &str) -> Result<(), ConfigError> {
 }
 
 #[must_use]
-pub fn options_schema() -> Value {
+fn options_schema(required: bool) -> Value {
+    let required = if required {
+        json!(["base_url", "model", "voice"])
+    } else {
+        json!([])
+    };
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "additionalProperties": false,
-        "required": ["base_url"],
+        "required": required,
         "properties": {
-            "base_url": {"type": "string", "minLength": 1},
+            "base_url": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
+            "model": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
+            "voice": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
             "transport": {"enum": ["loopback_http", "remote_https"], "default": "loopback_http"},
-            "http_audio_format": {"enum": ["wav", "pcm", "mp3", "opus", "aac", "flac"], "default": "wav"},
             "pcm_sample_rate_hz": {"type": "integer", "minimum": 8000, "maximum": 96000},
             "pcm_channels": {"type": "integer", "minimum": 1, "maximum": 2},
-            "api_key": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
+            "api_key": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$", "writeOnly": true},
             "speed": {"type": "number", "minimum": 0.25, "maximum": 4.0},
-            "instructions": {"type": "string", "minLength": 1, "maxLength": 2048},
-            "voices": {
-                "type": "array", "maxItems": 256,
-                "items": {
-                    "type": "object", "additionalProperties": false, "required": ["id"],
-                    "properties": {
-                        "id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
-                        "name": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
-                        "languages": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$"}},
-                        "description": {"type": "string", "maxLength": 512, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"}
-                    }
+            "instructions": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"}
+        }
+    })
+}
+
+#[must_use]
+pub fn provider_options_schema() -> Value {
+    options_schema(true)
+}
+
+#[must_use]
+pub fn management_options_schema() -> Value {
+    options_schema(false)
+}
+
+#[must_use]
+pub fn utterance_options_schema() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "maxProperties": 64,
+        "properties": {
+            "speed": {
+                "type": "number",
+                "minimum": 0.25,
+                "maximum": 4.0,
+                "title": "Speaking speed",
+                "description": "Controls the speech speed for this utterance.",
+                "x-utterpipe": {
+                    "default_behavior": "Omission uses the configured provider speed or the service default.",
+                    "use_when": "Use when this utterance should be spoken faster or slower.",
+                    "omit_when": "Omit when the configured or service-default speed is suitable."
+                }
+            },
+            "instructions": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048,
+                "title": "Voice instructions",
+                "description": "Natural-language delivery guidance for this utterance when supported by the selected model.",
+                "x-utterpipe": {
+                    "default_behavior": "Omission uses the configured provider instructions or no extra guidance.",
+                    "use_when": "Use to request a particular tone, emotion, pacing, or delivery style.",
+                    "omit_when": "Omit when no utterance-specific delivery guidance is needed."
                 }
             }
         }
@@ -506,14 +564,14 @@ mod tests {
     fn options(base_url: &str, transport: Transport) -> ProviderOptions {
         ProviderOptions {
             base_url: base_url.to_owned(),
+            model: "gpt-4o-mini-tts".to_owned(),
+            voice: "alloy".to_owned(),
             transport,
-            http_audio_format: HttpAudioFormat::Wav,
             pcm_sample_rate_hz: None,
             pcm_channels: None,
             api_key: None,
             speed: None,
             instructions: None,
-            voices: Vec::new(),
         }
     }
 
@@ -569,27 +627,21 @@ mod tests {
     fn option_objects_are_strict() {
         let error = serde_json::from_value::<ProviderOptions>(json!({
             "base_url": "http://127.0.0.1/v1",
+            "model": "model",
+            "voice": "voice",
             "unknown": true
         }));
         assert!(error.is_err());
 
         for value in [
-            json!({"base_url":"http://127.0.0.1/v1", "api_key":null}),
-            json!({"base_url":"http://127.0.0.1/v1", "speed":null}),
-            json!({"base_url":"http://127.0.0.1/v1", "instructions":null}),
-            json!({"base_url":"http://127.0.0.1/v1", "pcm_sample_rate_hz":null}),
-            json!({"base_url":"http://127.0.0.1/v1", "pcm_channels":null}),
-            json!({"base_url":"http://127.0.0.1/v1", "voices":[{"id":"voice", "name":null}]}),
-            json!({"base_url":"http://127.0.0.1/v1", "voices":[{"id":"voice", "description":null}]}),
+            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "api_key":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "speed":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "instructions":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "pcm_sample_rate_hz":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "pcm_channels":null}),
         ] {
             assert!(serde_json::from_value::<ProviderOptions>(value).is_err());
         }
-
-        let error = serde_json::from_value::<ProviderOptions>(json!({
-            "base_url": "http://127.0.0.1/v1",
-            "voices": [{"id": "voice", "unknown": true}]
-        }));
-        assert!(error.is_err());
     }
 
     #[test]
@@ -620,8 +672,13 @@ mod tests {
     #[test]
     fn pcm_metadata_is_explicit_for_compatible_endpoints() {
         let mut options = options("http://127.0.0.1:8080/v1", Transport::LoopbackHttp);
-        options.http_audio_format = HttpAudioFormat::Pcm;
-        assert!(options.validate_and_resolve().is_err());
+        assert!(
+            options
+                .validate_and_resolve()
+                .unwrap()
+                .pcm_metadata
+                .is_none()
+        );
 
         options.pcm_sample_rate_hz = Some(22_050);
         options.pcm_channels = Some(2);
@@ -637,8 +694,7 @@ mod tests {
 
     #[test]
     fn official_openai_pcm_metadata_defaults_to_24khz_mono() {
-        let mut official = options("https://api.openai.com/v1", Transport::RemoteHttps);
-        official.http_audio_format = HttpAudioFormat::Pcm;
+        let official = options("https://api.openai.com/v1", Transport::RemoteHttps);
         let resolved = official.validate_and_resolve().unwrap();
         assert_eq!(
             resolved.pcm_metadata,
@@ -648,9 +704,14 @@ mod tests {
             })
         );
 
-        let mut lookalike = options("https://api.openai.com.example/v1", Transport::RemoteHttps);
-        lookalike.http_audio_format = HttpAudioFormat::Pcm;
-        assert!(lookalike.validate_and_resolve().is_err());
+        let lookalike = options("https://api.openai.com.example/v1", Transport::RemoteHttps);
+        assert!(
+            lookalike
+                .validate_and_resolve()
+                .unwrap()
+                .pcm_metadata
+                .is_none()
+        );
     }
 
     #[test]
@@ -660,7 +721,6 @@ mod tests {
         assert!(wav.validate_and_resolve().is_err());
 
         let mut pcm = options("http://127.0.0.1:8080/v1", Transport::LoopbackHttp);
-        pcm.http_audio_format = HttpAudioFormat::Pcm;
         pcm.pcm_sample_rate_hz = Some(7_999);
         pcm.pcm_channels = Some(1);
         assert!(pcm.validate_and_resolve().is_err());
@@ -670,47 +730,23 @@ mod tests {
     }
 
     #[test]
-    fn voice_manifest_fields_reject_every_unicode_control_range() {
-        let valid = VoiceOption {
-            id: "voice-🌟".to_owned(),
-            name: Some("Display name".to_owned()),
-            languages: vec!["en-US".to_owned()],
-            description: Some("Natural voice".to_owned()),
-        };
-        assert!(validate_voice_options(std::slice::from_ref(&valid)).is_ok());
-
-        for control in ['\t', '\u{1b}', '\u{7f}', '\u{85}'] {
-            let mut voice = valid.clone();
-            voice.id = format!("voice{control}id");
-            assert!(validate_voice_options(std::slice::from_ref(&voice)).is_err());
-
-            let mut voice = valid.clone();
-            voice.name = Some(format!("display{control}name"));
-            assert!(validate_voice_options(std::slice::from_ref(&voice)).is_err());
-
-            let mut voice = valid.clone();
-            voice.description = Some(format!("description{control}text"));
-            assert!(validate_voice_options(std::slice::from_ref(&voice)).is_err());
-        }
+    fn schemas_separate_runtime_management_and_utterance_options() {
+        assert_eq!(
+            provider_options_schema()["required"],
+            json!(["base_url", "model", "voice"])
+        );
+        assert_eq!(management_options_schema()["required"], json!([]));
+        assert_eq!(
+            provider_options_schema()["properties"]["api_key"]["writeOnly"],
+            true
+        );
+        assert!(utterance_options_schema()["properties"]["speed"]["x-utterpipe"].is_object());
     }
 
     #[test]
-    fn options_schema_forbids_both_unicode_control_ranges_in_voice_text() {
-        let schema = options_schema();
-        let properties = &schema["properties"]["voices"]["items"]["properties"];
-        let nonempty = r"^[^\u0000-\u001F\u007F-\u009F]+$";
-        let optional = r"^[^\u0000-\u001F\u007F-\u009F]*$";
-        assert_eq!(properties["id"]["pattern"], nonempty);
-        assert_eq!(properties["name"]["pattern"], nonempty);
-        assert_eq!(properties["description"]["pattern"], optional);
-    }
-
-    #[test]
-    fn equivalent_paths_include_lexical_aliases() {
-        assert!(paths_are_equivalent(
-            Path::new("/a/b/../c"),
-            Path::new("/a/c")
-        ));
-        assert!(!paths_are_equivalent(Path::new("/a/c"), Path::new("/a/d")));
+    fn overlapping_paths_include_lexical_aliases_and_nesting() {
+        assert!(paths_overlap(Path::new("/a/b/../c"), Path::new("/a/c")));
+        assert!(paths_overlap(Path::new("/a/c"), Path::new("/a/c/d")));
+        assert!(!paths_overlap(Path::new("/a/c"), Path::new("/a/d")));
     }
 }

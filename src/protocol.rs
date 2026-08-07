@@ -1,10 +1,11 @@
-use std::{collections::HashSet, fmt, path::Path, time::Duration};
+use std::{fmt, path::Path, time::Duration};
 
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Number, Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -16,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     PROVIDER_NAME, PROVIDER_SLUG, PROVIDER_VENDOR, PROVIDER_VERSION,
     config::{
-        HttpAudioFormat, PcmMetadata, ProviderOptions, ResolvedOptions, options_schema,
-        paths_are_equivalent, validate_identifier,
+        HttpAudioFormat, ManagementOptions, PcmMetadata, ProviderOptions, ResolvedOptions,
+        UtteranceOptions, management_options_schema, paths_overlap, provider_options_schema,
+        utterance_options_schema,
     },
     http::{self, SynthesisConfig, SynthesisError, SynthesisOutput},
 };
@@ -30,6 +32,7 @@ const MAX_CONTROL_BYTES: usize = 1_048_576;
 const MAX_AUDIO_BYTES: usize = 268_435_456;
 const MAX_TEXT_CODE_POINTS: usize = 4_096;
 const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
+const UTTERANCE_SCHEMA_PROFILE: &str = "utterpipe.utterance-options/1";
 const CANCELLATION_GRACE: Duration = Duration::from_secs(1);
 const WAV_FORMAT: &str = "audio/wav;codec=pcm_s16le";
 const PCM_FORMAT: &str = "audio/pcm;codec=pcm_s16le";
@@ -76,13 +79,12 @@ struct Request {
 
 struct RuntimeState {
     resolved: ResolvedOptions,
-    model_id: String,
-    voice_id: String,
     max_text_code_points: usize,
     max_audio_bytes: usize,
     synthesis_timeout: Duration,
     delivery: Delivery,
     audio_format: &'static str,
+    upstream_format: HttpAudioFormat,
 }
 
 struct ActiveSynthesis {
@@ -129,38 +131,50 @@ impl WireError {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HelloParams {
     protocol: String,
     versions: Vec<u64>,
     expected_provider: String,
     session: String,
+    utterance_schema_profiles: Vec<String>,
     host: HostIdentity,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HostIdentity {
     name: String,
     version: String,
 }
 
 #[derive(Deserialize)]
-struct InitializeParams {
+#[serde(deny_unknown_fields)]
+struct RuntimeInitializeParams {
     data_dir: String,
     cache_dir: String,
-    options: Value,
-    selection: Selection,
+    provider_options: Value,
     limits: Limits,
-    accepted_delivery_modes: Vec<String>,
-    accepted_audio_formats: Vec<String>,
+    accepted_audio_deliveries: Vec<AudioDelivery>,
 }
 
 #[derive(Deserialize)]
-struct Selection {
-    model_id: String,
-    voice_id: String,
+#[serde(deny_unknown_fields)]
+struct ManagementInitializeParams {
+    data_dir: String,
+    cache_dir: String,
+    provider_options: Value,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct AudioDelivery {
+    mode: String,
+    format: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Limits {
     max_text_code_points: u64,
     max_audio_bytes: u64,
@@ -168,20 +182,17 @@ struct Limits {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SynthesisParams {
     text: String,
+    #[serde(default)]
+    utterance_options: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CancelParams {
     request_id: String,
-}
-
-#[derive(Deserialize)]
-struct CatalogVoicesParams {
-    model_id: String,
-    scope: String,
-    refresh: bool,
 }
 
 /// Run one provider session over inherited standard input and output.
@@ -203,6 +214,7 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
     let mut session = None;
     let mut initialized = false;
     let mut runtime = None;
+    let mut management = None;
     let mut active: Option<ActiveSynthesis> = None;
 
     loop {
@@ -264,6 +276,15 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
             }
             ActiveEvent::Completed(completion) => {
                 let current = active.take().ok_or(ProtocolFailure::TaskFailed)?;
+                if current.cancellation_deadline.is_some() {
+                    write_error(
+                        &mut stdout,
+                        &current.id,
+                        &WireError::new("cancelled", "synthesis was cancelled"),
+                    )
+                    .await?;
+                    continue;
+                }
                 let Ok(outcome) = completion else {
                     write_error(
                         &mut stdout,
@@ -461,28 +482,46 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                         .await?;
                         continue;
                     }
-                    match initialize(&request.params, chosen_session) {
-                        Ok(state) => {
-                            let delivery_mode = match state.delivery {
-                                Delivery::Complete => "complete",
-                                Delivery::Incremental => "incremental",
-                            };
-                            let audio_format = state.audio_format;
-                            runtime = Some(state);
-                            initialized = true;
-                            write_result(
-                                &mut stdout,
-                                &request.id,
-                                json!({
-                                    "ready": true,
-                                    "delivery_mode": delivery_mode,
-                                    "audio_format": audio_format,
-                                    "options_schema_version": 1
-                                }),
-                            )
-                            .await?;
-                        }
-                        Err(error) => write_error(&mut stdout, &request.id, &error).await?,
+                    match chosen_session {
+                        Session::Runtime => match initialize_runtime(&request.params) {
+                            Ok(state) => {
+                                let delivery_mode = match state.delivery {
+                                    Delivery::Complete => "complete",
+                                    Delivery::Incremental => "incremental",
+                                };
+                                let audio_format = state.audio_format;
+                                let schema = utterance_options_schema();
+                                let digest = utterance_schema_digest(&schema)
+                                    .map_err(|_| ProtocolFailure::TaskFailed)?;
+                                runtime = Some(state);
+                                initialized = true;
+                                write_result(
+                                    &mut stdout,
+                                    &request.id,
+                                    json!({
+                                        "ready": true,
+                                        "audio_delivery": {
+                                            "mode": delivery_mode,
+                                            "format": audio_format
+                                        },
+                                        "utterance_options_schema": schema,
+                                        "utterance_options_schema_digest": digest
+                                    }),
+                                )
+                                .await?;
+                            }
+                            Err(error) => write_error(&mut stdout, &request.id, &error).await?,
+                        },
+                        Session::Management => match initialize_management(&request.params) {
+                            Ok(options) => {
+                                management = Some(options);
+                                initialized = true;
+                                write_result(&mut stdout, &request.id, json!({"ready": true}))
+                                    .await?;
+                            }
+                            Err(error) => write_error(&mut stdout, &request.id, &error).await?,
+                        },
+                        Session::Inspect => unreachable!("inspect initialization rejected above"),
                     }
                     continue;
                 }
@@ -530,8 +569,37 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                             }
                         };
                         let state = runtime.as_ref().ok_or(ProtocolFailure::TaskFailed)?;
+                        let Ok(utterance_options): Result<UtteranceOptions, _> =
+                            serde_json::from_value(Value::Object(params.utterance_options.clone()))
+                        else {
+                            write_error(
+                                &mut stdout,
+                                &request.id,
+                                &WireError::new(
+                                    "invalid_utterance_options",
+                                    "utterance options do not match the resolved schema",
+                                ),
+                            )
+                            .await?;
+                            continue;
+                        };
+                        if utterance_options.validate().is_err() {
+                            write_error(
+                                &mut stdout,
+                                &request.id,
+                                &WireError::new(
+                                    "invalid_utterance_options",
+                                    "utterance options do not match the resolved schema",
+                                ),
+                            )
+                            .await?;
+                            continue;
+                        }
                         let text_length = params.text.chars().count();
-                        if text_length == 0 || text_length > state.max_text_code_points {
+                        if text_length == 0
+                            || text_length > state.max_text_code_points
+                            || params.text.contains('\0')
+                        {
                             write_error(
                                 &mut stdout,
                                 &request.id,
@@ -546,8 +614,11 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                         let cancellation = CancellationToken::new();
                         let synthesis_config = SynthesisConfig {
                             resolved: state.resolved.clone(),
-                            model_id: state.model_id.clone(),
-                            voice_id: state.voice_id.clone(),
+                            audio_format: state.upstream_format,
+                            speed: utterance_options.speed.or(state.resolved.speed),
+                            instructions: utterance_options
+                                .instructions
+                                .or_else(|| state.resolved.instructions.clone()),
                             max_audio_bytes: state.max_audio_bytes,
                             timeout: state.synthesis_timeout,
                             incremental: state.delivery == Delivery::Incremental,
@@ -590,25 +661,34 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                         if let Err(error) = require_empty_params(&request.params) {
                             write_error(&mut stdout, &request.id, &error).await?;
                         } else {
+                            let options = management.as_ref().ok_or(ProtocolFailure::TaskFailed)?;
+                            let missing = options.missing_required_options();
+                            let (status, issues) = if missing.is_empty() {
+                                ("ready", Vec::new())
+                            } else {
+                                let names = missing.join(", ");
+                                (
+                                    "incomplete",
+                                    vec![json!({
+                                        "severity": "error",
+                                        "code": "missing_required_options",
+                                        "message": format!("Required provider options are missing: {names}"),
+                                        "remediation": format!("Configure these provider options: {names}")
+                                    })],
+                                )
+                            };
                             write_result(
                                 &mut stdout,
                                 &request.id,
-                                json!({"status": "ready", "issues": []}),
+                                json!({"status": status, "issues": issues}),
                             )
                             .await?;
                         }
                     }
-                    (Session::Management, "catalog.voices") => {
-                        let state = runtime.as_ref().ok_or(ProtocolFailure::TaskFailed)?;
-                        match catalog_voices(&request.params, state) {
-                            Ok(result) => write_result(&mut stdout, &request.id, result).await?,
-                            Err(error) => write_error(&mut stdout, &request.id, &error).await?,
-                        }
-                    }
                     (
                         Session::Management,
-                        "catalog.models" | "prepare.plan" | "prepare.apply" | "remove.plan"
-                        | "remove.apply" | "voice.import",
+                        "catalog.items" | "prepare.plan" | "prepare.apply" | "remove.plan"
+                        | "remove.apply" | "asset.import",
                     ) => {
                         write_error(
                             &mut stdout,
@@ -668,16 +748,29 @@ fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
             "protocol versions contain an out-of-range integer",
         ));
     }
-    if hello.protocol != "utterpipe.tts" || !hello.versions.contains(&1) {
+    if hello.protocol != "utterpipe.tts" || !hello.versions.contains(&2) {
         return Err(WireError::new(
             "unsupported_protocol",
-            "the host did not offer utterpipe.tts protocol major 1",
+            "the host did not offer utterpipe.tts protocol major 2",
         ));
     }
-    if hello.expected_provider.is_empty()
-        || hello.host.name.is_empty()
-        || hello.host.version.is_empty()
+    if hello.expected_provider != PROVIDER_SLUG {
+        return Err(WireError::new(
+            "provider_mismatch",
+            "expected provider does not match this provider",
+        ));
+    }
+    if !hello
+        .utterance_schema_profiles
+        .iter()
+        .any(|profile| profile == UTTERANCE_SCHEMA_PROFILE)
     {
+        return Err(WireError::new(
+            "unsupported_schema_profile",
+            "the host did not offer utterpipe.utterance-options/1",
+        ));
+    }
+    if hello.host.name.is_empty() || hello.host.version.is_empty() {
         return Err(WireError::new(
             "invalid_message",
             "hello identity fields are empty",
@@ -693,49 +786,40 @@ fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
         session,
         json!({
             "protocol": "utterpipe.tts",
-            "version": 1,
+            "version": 2,
+            "framing": "UTP1",
             "provider": {
                 "slug": PROVIDER_SLUG,
                 "name": PROVIDER_NAME,
                 "vendor": PROVIDER_VENDOR,
                 "version": PROVIDER_VERSION
             },
-            "capabilities": {
-                "synthesis": true,
-                "cancellation": true,
-                "model_catalog": false,
-                "voice_catalog": true,
-                "prepare": false,
-                "remove": false,
-                "voice_import": false
-            },
-            "delivery_modes": ["incremental", "complete"],
-            "audio_formats": [FLAC_FORMAT, AAC_FORMAT, OGG_OPUS_FORMAT, MP3_FORMAT, PCM_FORMAT, WAV_FORMAT],
-            "options_schema": options_schema()
+            "capabilities": ["synthesis", "synthesis.cancel"],
+            "audio_deliveries": supported_audio_deliveries(),
+            "utterance_schema_profile": UTTERANCE_SCHEMA_PROFILE,
+            "provider_options_schema": provider_options_schema(),
+            "management_options_schema": management_options_schema(),
+            "catalogs": [],
+            "import_kinds": []
         }),
     ))
 }
 
-fn initialize(params: &Value, session: Session) -> Result<RuntimeState, WireError> {
-    let params: InitializeParams = decode_params(params)?;
+fn initialize_runtime(params: &Value) -> Result<RuntimeState, WireError> {
+    let params: RuntimeInitializeParams = decode_params(params)?;
     let data_path = Path::new(&params.data_dir);
     let cache_path = Path::new(&params.cache_dir);
-    if !data_path.is_absolute()
-        || !cache_path.is_absolute()
-        || paths_are_equivalent(data_path, cache_path)
+    if !data_path.is_absolute() || !cache_path.is_absolute() || paths_overlap(data_path, cache_path)
     {
         return Err(WireError::new(
-            "invalid_options",
-            "data_dir and cache_dir must be different absolute paths",
+            "invalid_message",
+            "data_dir and cache_dir must be distinct, non-nested absolute paths",
         ));
     }
-    validate_identifier("model ID", &params.selection.model_id)
-        .map_err(|error| WireError::new("invalid_selection", error.public_message()))?;
-    validate_identifier("voice ID", &params.selection.voice_id)
-        .map_err(|error| WireError::new("invalid_selection", error.public_message()))?;
     if params.limits.max_text_code_points > MAX_SAFE_JSON_INTEGER
         || params.limits.max_audio_bytes > MAX_SAFE_JSON_INTEGER
         || params.limits.synthesis_timeout_ms > MAX_SAFE_JSON_INTEGER
+        || params.limits.max_audio_bytes > u64::from(u32::MAX)
     {
         return Err(WireError::new(
             "invalid_message",
@@ -747,163 +831,135 @@ fn initialize(params: &Value, session: Session) -> Result<RuntimeState, WireErro
         || params.limits.synthesis_timeout_ms == 0
     {
         return Err(WireError::new(
-            "invalid_options",
+            "invalid_message",
             "all negotiated limits must be positive",
         ));
     }
     let max_audio_bytes =
         usize::try_from(params.limits.max_audio_bytes.min(MAX_AUDIO_BYTES as u64))
-            .map_err(|_| WireError::new("invalid_options", "audio limit is unsupported"))?;
+            .map_err(|_| WireError::new("invalid_message", "audio limit is unsupported"))?;
     let max_text_code_points = usize::try_from(
         params
             .limits
             .max_text_code_points
             .min(MAX_TEXT_CODE_POINTS as u64),
     )
-    .map_err(|_| WireError::new("invalid_options", "text limit is unsupported"))?;
+    .map_err(|_| WireError::new("invalid_message", "text limit is unsupported"))?;
     let synthesis_timeout = Duration::from_millis(params.limits.synthesis_timeout_ms);
     if std::time::Instant::now()
         .checked_add(synthesis_timeout)
         .is_none()
     {
         return Err(WireError::new(
-            "invalid_options",
+            "invalid_message",
             "synthesis timeout is too large for this platform",
         ));
     }
-    let options: ProviderOptions = serde_json::from_value(params.options.clone())
-        .map_err(|_| WireError::new("invalid_options", "provider options are invalid"))?;
+    let options: ProviderOptions = serde_json::from_value(params.provider_options.clone())
+        .map_err(|_| WireError::new("invalid_provider_options", "provider options are invalid"))?;
     let resolved = options
         .validate_and_resolve()
-        .map_err(|error| WireError::new("invalid_options", error.public_message()))?;
-    let (delivery, audio_format) = negotiate_delivery(&resolved, &params, session)?;
+        .map_err(|error| WireError::new("invalid_provider_options", error.public_message()))?;
+    let (delivery, audio_format, upstream_format) = negotiate_delivery(&resolved, &params)?;
 
     Ok(RuntimeState {
         resolved,
-        model_id: params.selection.model_id,
-        voice_id: params.selection.voice_id,
         max_text_code_points,
         max_audio_bytes,
         synthesis_timeout,
         delivery,
         audio_format,
+        upstream_format,
     })
+}
+
+fn initialize_management(params: &Value) -> Result<ManagementOptions, WireError> {
+    let params: ManagementInitializeParams = decode_params(params)?;
+    let data_path = Path::new(&params.data_dir);
+    let cache_path = Path::new(&params.cache_dir);
+    if !data_path.is_absolute() || !cache_path.is_absolute() || paths_overlap(data_path, cache_path)
+    {
+        return Err(WireError::new(
+            "invalid_message",
+            "data_dir and cache_dir must be distinct, non-nested absolute paths",
+        ));
+    }
+    let options: ManagementOptions = serde_json::from_value(params.provider_options)
+        .map_err(|_| WireError::new("invalid_provider_options", "provider options are invalid"))?;
+    options
+        .validate_partial()
+        .map_err(|error| WireError::new("invalid_provider_options", error.public_message()))?;
+    Ok(options)
 }
 
 fn negotiate_delivery(
     resolved: &ResolvedOptions,
-    params: &InitializeParams,
-    session: Session,
-) -> Result<(Delivery, &'static str), WireError> {
-    if session == Session::Management
-        && params
-            .accepted_delivery_modes
+    params: &RuntimeInitializeParams,
+) -> Result<(Delivery, &'static str, HttpAudioFormat), WireError> {
+    if params.accepted_audio_deliveries.is_empty()
+        || params
+            .accepted_audio_deliveries
             .iter()
-            .any(|mode| mode == "complete")
-        && params
-            .accepted_audio_formats
-            .iter()
-            .any(|format| format == WAV_FORMAT)
+            .enumerate()
+            .any(|(index, delivery)| params.accepted_audio_deliveries[..index].contains(delivery))
     {
-        return Ok((Delivery::Complete, WAV_FORMAT));
+        return Err(WireError::new(
+            "invalid_message",
+            "accepted audio deliveries must be nonempty and unique",
+        ));
     }
-    let (audio_format, complete, incremental, description) = match resolved.http_audio_format {
-        HttpAudioFormat::Wav => (WAV_FORMAT, true, false, "complete PCM16 WAV"),
-        HttpAudioFormat::Pcm => (PCM_FORMAT, false, true, "incremental raw PCM16"),
-        HttpAudioFormat::Mp3 => (MP3_FORMAT, true, true, "MP3"),
-        HttpAudioFormat::Opus => (OGG_OPUS_FORMAT, true, true, "Ogg Opus"),
-        HttpAudioFormat::Aac => (AAC_FORMAT, true, true, "AAC"),
-        HttpAudioFormat::Flac => (FLAC_FORMAT, true, true, "FLAC"),
-    };
-    let accepts_format = params
-        .accepted_audio_formats
-        .iter()
-        .any(|format| format == audio_format);
-    if accepts_format {
-        for mode in &params.accepted_delivery_modes {
-            match mode.as_str() {
-                "complete" if complete => return Ok((Delivery::Complete, audio_format)),
-                "incremental" if incremental => return Ok((Delivery::Incremental, audio_format)),
-                _ => {}
+    for candidate in &params.accepted_audio_deliveries {
+        if let Some((delivery, format)) = delivery_pair(candidate) {
+            if format == HttpAudioFormat::Pcm && resolved.pcm_metadata.is_none() {
+                return Err(WireError::new(
+                    "invalid_provider_options",
+                    "pcm_sample_rate_hz and pcm_channels are required when raw PCM is selected",
+                ));
             }
+            return Ok((delivery, http_format_name(format), format));
         }
     }
     Err(WireError::new(
-        "invalid_options",
-        format!("the host must accept a compatible {description} delivery pair"),
+        "invalid_message",
+        "the host did not offer a compatible audio delivery",
     ))
 }
 
-fn catalog_voices(params: &Value, state: &RuntimeState) -> Result<Value, WireError> {
-    let params: CatalogVoicesParams = decode_params(params)?;
-    if params.model_id != state.model_id {
-        return Err(WireError::new(
-            "invalid_selection",
-            "voice catalog model does not match the initialized model",
-        ));
-    }
-    if !matches!(params.scope.as_str(), "installed" | "available" | "all") {
-        return Err(WireError::new("invalid_message", "unknown catalog scope"));
-    }
-    // The manifest is configuration-backed, so refresh remains valid but has no
-    // network or mutation side effect.
-    let _ = params.refresh;
-
-    Ok(voice_manifest(
-        &state.resolved.voices,
-        Some(&state.voice_id),
-    ))
+fn supported_audio_deliveries() -> Value {
+    json!([
+        {"mode":"complete", "format":WAV_FORMAT},
+        {"mode":"incremental", "format":PCM_FORMAT},
+        {"mode":"complete", "format":MP3_FORMAT},
+        {"mode":"incremental", "format":MP3_FORMAT},
+        {"mode":"complete", "format":OGG_OPUS_FORMAT},
+        {"mode":"incremental", "format":OGG_OPUS_FORMAT},
+        {"mode":"complete", "format":AAC_FORMAT},
+        {"mode":"incremental", "format":AAC_FORMAT},
+        {"mode":"complete", "format":FLAC_FORMAT},
+        {"mode":"incremental", "format":FLAC_FORMAT}
+    ])
 }
 
-/// Build the same full voice catalog used by protocol and standalone commands.
-#[must_use]
-pub fn voice_manifest(voices: &[crate::config::VoiceOption], selected: Option<&str>) -> Value {
-    let mut manifest = Vec::new();
-    let mut seen = HashSet::new();
-    for voice in voices {
-        seen.insert(voice.id.as_str());
-        manifest.push(voice_descriptor(
-            &voice.id,
-            voice.name.as_deref().unwrap_or(&voice.id),
-            &voice.languages,
-            voice.description.as_deref(),
-        ));
+fn delivery_pair(candidate: &AudioDelivery) -> Option<(Delivery, HttpAudioFormat)> {
+    match (candidate.mode.as_str(), candidate.format.as_str()) {
+        ("complete", WAV_FORMAT) => Some((Delivery::Complete, HttpAudioFormat::Wav)),
+        ("incremental", PCM_FORMAT) => Some((Delivery::Incremental, HttpAudioFormat::Pcm)),
+        ("complete", MP3_FORMAT) => Some((Delivery::Complete, HttpAudioFormat::Mp3)),
+        ("incremental", MP3_FORMAT) => Some((Delivery::Incremental, HttpAudioFormat::Mp3)),
+        ("complete", OGG_OPUS_FORMAT) => Some((Delivery::Complete, HttpAudioFormat::Opus)),
+        ("incremental", OGG_OPUS_FORMAT) => Some((Delivery::Incremental, HttpAudioFormat::Opus)),
+        ("complete", AAC_FORMAT) => Some((Delivery::Complete, HttpAudioFormat::Aac)),
+        ("incremental", AAC_FORMAT) => Some((Delivery::Incremental, HttpAudioFormat::Aac)),
+        ("complete", FLAC_FORMAT) => Some((Delivery::Complete, HttpAudioFormat::Flac)),
+        ("incremental", FLAC_FORMAT) => Some((Delivery::Incremental, HttpAudioFormat::Flac)),
+        _ => None,
     }
-    if let Some(selected) = selected
-        && !seen.contains(selected)
-    {
-        manifest.push(voice_descriptor(selected, selected, &[], None));
-    }
-    json!({"voices": manifest})
 }
 
-fn voice_descriptor(
-    id: &str,
-    name: &str,
-    languages: &[String],
-    description: Option<&str>,
-) -> Value {
-    let mut descriptor = json!({
-        "id": id,
-        "name": name,
-        "status": "available",
-        "kind": "remote",
-        "languages": languages,
-        "license": {
-            "id": "service-defined",
-            "url": "https://github.com/4piu/utterpipe-openai-http#voice-and-service-licenses",
-            "requires_acceptance": false
-        }
-    });
-    if let Some(description) = description
-        && let Some(object) = descriptor.as_object_mut()
-    {
-        object.insert(
-            "description".to_owned(),
-            Value::String(description.to_owned()),
-        );
-    }
-    descriptor
+fn utterance_schema_digest(schema: &Value) -> Result<String, serde_json::Error> {
+    let canonical = serde_json_canonicalizer::to_vec(schema)?;
+    let digest = Sha256::digest(canonical);
+    Ok(format!("sha256:{digest:x}"))
 }
 
 fn is_runtime_method(method: &str) -> bool {
@@ -917,13 +973,12 @@ fn is_management_method(method: &str) -> bool {
     matches!(
         method,
         "provider.validate"
-            | "catalog.models"
-            | "catalog.voices"
+            | "catalog.items"
             | "prepare.plan"
             | "prepare.apply"
             | "remove.plan"
             | "remove.apply"
-            | "voice.import"
+            | "asset.import"
     )
 }
 

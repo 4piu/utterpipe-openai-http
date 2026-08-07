@@ -18,8 +18,9 @@ pub const MAX_INCREMENTAL_FRAME_BYTES: usize = 1_048_576;
 #[derive(Clone)]
 pub struct SynthesisConfig {
     pub resolved: ResolvedOptions,
-    pub model_id: String,
-    pub voice_id: String,
+    pub audio_format: HttpAudioFormat,
+    pub speed: Option<f64>,
+    pub instructions: Option<String>,
     pub max_audio_bytes: usize,
     pub timeout: Duration,
     pub incremental: bool,
@@ -53,6 +54,8 @@ pub enum SynthesisError {
     EndpointUnavailable,
     #[error("the speech service is temporarily unavailable")]
     TemporarilyUnavailable,
+    #[error("the speech service rate limit was reached")]
+    RateLimited,
     #[error("the speech service rejected the synthesis request")]
     ServiceFailure,
     #[error("speech audio exceeds the negotiated byte limit")]
@@ -68,7 +71,9 @@ impl SynthesisError {
             Self::Cancelled => "cancelled",
             Self::Timeout => "timeout",
             Self::Network | Self::TemporarilyUnavailable => "network_error",
-            Self::Authentication | Self::EndpointUnavailable => "engine_unavailable",
+            Self::Authentication => "authentication_failed",
+            Self::RateLimited => "rate_limited",
+            Self::EndpointUnavailable => "engine_unavailable",
             Self::ServiceFailure | Self::InvalidAudio => "synthesis_failed",
             Self::OutputTooLarge => "output_too_large",
         }
@@ -99,7 +104,7 @@ pub async fn synthesize(
     cancellation: CancellationToken,
     audio_sender: mpsc::Sender<Vec<u8>>,
 ) -> Result<SynthesisOutput, SynthesisError> {
-    let (response_format, accept) = match config.resolved.http_audio_format {
+    let (response_format, accept) = match config.audio_format {
         HttpAudioFormat::Wav => ("wav", "audio/wav"),
         HttpAudioFormat::Pcm => ("pcm", "application/octet-stream"),
         HttpAudioFormat::Mp3 => ("mp3", "audio/mpeg"),
@@ -108,12 +113,12 @@ pub async fn synthesize(
         HttpAudioFormat::Flac => ("flac", "audio/flac"),
     };
     let request_body = SpeechRequest {
-        model: &config.model_id,
+        model: &config.resolved.model,
         input: &text,
-        voice: &config.voice_id,
+        voice: &config.resolved.voice,
         response_format,
-        speed: config.resolved.speed,
-        instructions: config.resolved.instructions.as_deref(),
+        speed: config.speed,
+        instructions: config.instructions.as_deref(),
     };
     let mut builder = config
         .resolved
@@ -139,7 +144,7 @@ pub async fn synthesize(
             return Err(SynthesisError::OutputTooLarge);
         }
 
-        match config.resolved.http_audio_format {
+        match config.audio_format {
             HttpAudioFormat::Wav => read_complete_wav(response, config.max_audio_bytes).await,
             HttpAudioFormat::Pcm => {
                 let metadata = config
@@ -157,7 +162,7 @@ pub async fn synthesize(
                 stream_encoded(
                     response,
                     config.max_audio_bytes,
-                    config.resolved.http_audio_format,
+                    config.audio_format,
                     audio_sender,
                 )
                 .await
@@ -166,12 +171,7 @@ pub async fn synthesize(
             | HttpAudioFormat::Opus
             | HttpAudioFormat::Aac
             | HttpAudioFormat::Flac => {
-                read_complete_encoded(
-                    response,
-                    config.max_audio_bytes,
-                    config.resolved.http_audio_format,
-                )
-                .await
+                read_complete_encoded(response, config.max_audio_bytes, config.audio_format).await
             }
         }
     };
@@ -364,7 +364,8 @@ fn map_status(status: StatusCode) -> SynthesisError {
     match status.as_u16() {
         401 | 403 => SynthesisError::Authentication,
         404 => SynthesisError::EndpointUnavailable,
-        408 | 429 => SynthesisError::TemporarilyUnavailable,
+        408 => SynthesisError::TemporarilyUnavailable,
+        429 => SynthesisError::RateLimited,
         _ => SynthesisError::ServiceFailure,
     }
 }

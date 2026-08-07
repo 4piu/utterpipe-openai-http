@@ -1,21 +1,17 @@
-# UtterPipe OpenAI-compatible HTTP provider
+# UtterPipe OpenAI-compatible HTTP
 
-`utterpipe-openai-http` is a small, self-contained provider that adapts an
-OpenAI-compatible `POST /v1/audio/speech` endpoint to the UtterPipe TTS Provider
-Protocol. It supervises no service and downloads no models.
-All service settings arrive from the launching UtterPipe host during session
-initialization.
+`utterpipe-openai-http` connects an UtterPipe host to an OpenAI-compatible
+`POST /v1/audio/speech` endpoint. It is one native executable: it installs no
+service or model and stores no configuration.
 
-The provider accepts either an explicitly loopback HTTP endpoint or an
-explicitly remote HTTPS endpoint. It sends one non-retried request and accepts
-complete PCM16 RIFF/WAVE, incremental raw PCM16, or unchanged
-MP3/Ogg Opus/AAC/FLAC with complete or incremental delivery. Redirects and
-proxies are disabled.
+It supports complete WAV, incremental raw PCM16, and complete or incremental
+MP3, Ogg Opus, AAC, and FLAC. The host chooses one exact delivery/format pair;
+the provider requests that format upstream and relays the result. Redirects,
+proxies, and automatic retries are disabled.
 
 ## Install
 
-After the first tagged release, install the latest checksum-verified executable
-for the current user:
+Install, reinstall, or update to the latest release with the same command:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.sh | sh
@@ -25,16 +21,11 @@ curl -fsSL https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/ins
 irm https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.ps1 | iex
 ```
 
-The same one-line command handles initial installation, reinstallation, and
-updates. Run it again to verify and replace the executable with the current
-latest release. Stop running provider instances first, especially on Windows
-where an active executable may be locked.
-
-The default destinations are `${XDG_BIN_HOME:-$HOME/.local/bin}` on Unix and
+The default destination is `${XDG_BIN_HOME:-$HOME/.local/bin}` on Unix and
 `%LOCALAPPDATA%\Programs\UtterPipe\bin` on Windows. Agent Speak discovers the
-provider there through `PATH`, or beside its own executable.
+provider on `PATH` or beside its own executable.
 
-Remove the executable with:
+### Uninstall
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.sh | sh -s -- --uninstall
@@ -44,94 +35,53 @@ curl -fsSL https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/ins
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.ps1))) -Uninstall
 ```
 
-Provider configuration and credentials are never stored by the installer.
-
-## Build
-
-Rust 1.88 or newer is required.
-
-```sh
-cargo build --release --locked
-cargo test --locked --all-targets
-cargo clippy --locked --all-targets --all-features -- -D warnings
-```
-
-The release executable is `target/release/utterpipe-openai-http` (or `.exe` on
-Windows). It has no language-runtime or OpenSSL prerequisite. Remote HTTPS uses
-the operating system's certificate-verification policy through Rustls' platform
-verifier.
-
 ## Commands
 
 ```text
 utterpipe-openai-http info
-utterpipe-openai-http doctor --base-url http://127.0.0.1:7788/v1
-utterpipe-openai-http doctor --base-url https://api.openai.com/v1 --transport remote_https --http-audio-format pcm
-utterpipe-openai-http voices --voice alloy --voice nova
+utterpipe-openai-http doctor --base-url http://127.0.0.1:7788/v1 --model local-model --voice local-voice
+utterpipe-openai-http doctor --base-url https://api.openai.com/v1 --transport remote_https --model gpt-4o-mini-tts --voice coral
 utterpipe-openai-http protocol --stdio
 ```
 
-`doctor` validates endpoint policy and non-secret options without accessing the
-network. `doctor --network` explains that protocol v1 has no portable
-non-billable probe and still sends no request. Credentials are accepted only as
-provider options during protocol initialization, keeping them out of process
-arguments.
+`info` describes the executable. `doctor` validates endpoint policy and options
+without contacting the service. `protocol --stdio` is the machine entry point;
+stdout is reserved for UtterPipe frames.
 
-`protocol --stdio` is the machine entry point. Standard output is reserved for
-UtterPipe frames; diagnostics use standard error.
+## Configuration
 
-## Provider options
+These are provider-specific options supplied by an UtterPipe host:
 
-An UtterPipe host supplies options during `session.initialize`:
+| Option | Required | Meaning |
+| --- | --- | --- |
+| `base_url` | yes | API root ending in `/v1` |
+| `model` | yes | Upstream speech model string |
+| `voice` | yes | Upstream voice string |
+| `transport` | no | `loopback_http` (default) or `remote_https` |
+| `api_key` | no | Bearer credential |
+| `pcm_sample_rate_hz`, `pcm_channels` | conditional | Raw PCM metadata for compatible endpoints; configure both |
+| `speed` | no | Default speed from 0.25 through 4.0 |
+| `instructions` | no | Default delivery guidance, up to 2,048 characters |
 
-```json
-{
-  "base_url": "http://127.0.0.1:7788/v1",
-  "transport": "loopback_http",
-  "http_audio_format": "pcm",
-  "pcm_sample_rate_hz": 24000,
-  "pcm_channels": 1,
-  "api_key": "replace-with-service-api-key",
-  "speed": 1.05,
-  "instructions": "Speak calmly.",
-  "voices": [
-    {"id": "alloy", "name": "Alloy", "languages": ["en"]}
-  ]
-}
-```
+`loopback_http` accepts only an IP literal in `127.0.0.0/8` or `::1`.
+`remote_https` must be selected explicitly. URLs cannot contain credentials,
+queries, fragments, or dot segments.
 
-`transport` defaults to `loopback_http`, which requires an IP literal in
-`127.0.0.0/8` or `::1`. `remote_https` must be selected explicitly for an HTTPS
-endpoint. URLs cannot contain credentials, query strings, fragments, or dot
-segments and must end at a `v1` API root.
+The output format is not a provider option. The downstream host offers only
+formats it can consume, and UtterPipe negotiation selects the first compatible
+pair. For raw PCM from the exact official OpenAI endpoint, the provider knows
+the documented 24 kHz mono layout. Other compatible endpoints must configure
+both PCM metadata fields if PCM should be selectable.
 
-`http_audio_format` defaults to `wav`, preserving complete delivery. Selecting
-`pcm` requests raw signed 16-bit little-endian samples and negotiates UtterPipe
-incremental delivery. For the exact official `https://api.openai.com/v1`
-endpoint, PCM defaults to 24 kHz mono. OpenAI-compatible endpoints must set both
-`pcm_sample_rate_hz` and `pcm_channels`, because raw samples carry no metadata.
-Selecting `mp3`, `opus`, `aac`, or `flac` asks the host to negotiate complete or
-incremental encoded delivery. The provider removes HTTP transfer framing and
-relays the entity body unchanged; the downstream host validates and decodes it.
-This keeps the provider small and avoids duplicate codec work. Encoded modes
-omit PCM metadata because their streams are self-describing. A host that cannot
-decode one of these formats simply omits it from negotiation.
+`speed` and `instructions` may also be sent per utterance. A per-call value
+replaces the configured default for that request only. The host decides which
+of these options an agent is allowed to control.
 
-When `api_key` is present and non-empty, the provider sends it as a Bearer token.
-It redacts the value from diagnostics, holds owned copies in zeroizing memory,
-and never reports or persists it. When omitted, no `Authorization` header is
-sent. Keep the host configuration containing the key private; do not place it
-in a URL, command argument, or voice manifest.
+OpenAI-compatible speech APIs have no portable model or voice catalog, so this
+provider does not invent one. Configure the identifiers documented by your
+service.
 
-The voice list is a configured display manifest. OpenAI-compatible speech APIs
-do not define portable voice discovery; the initialized voice ID is always
-included even when absent from the manifest.
-
-## Use with Agent Speak
-
-The following `[tts]` portion targets OpenAI's official speech endpoint with its
-current `gpt-4o-mini-tts` model and `coral` voice. The same provider also works
-with a compatible endpoint by changing the provider options.
+### Agent Speak example
 
 ```toml
 schema_version = 1
@@ -139,60 +89,52 @@ schema_version = 1
 [tts]
 enabled = true
 backend = "utterpipe-openai-http"
-model_id = "gpt-4o-mini-tts"
-voice_id = "coral"
 maximum_characters = 500
+agent_utterance_options = ["instructions", "speed"]
 
 [tts.provider_options]
 base_url = "https://api.openai.com/v1"
 transport = "remote_https"
-http_audio_format = "pcm"
 api_key = "replace-with-service-api-key"
+model = "gpt-4o-mini-tts"
+voice = "coral"
+speed = 1.0
 instructions = "Speak clearly and naturally."
-voices = [{ id = "coral", name = "Coral", languages = ["en"] }]
 ```
 
-Agent Speak passes `provider_options` directly during provider initialization.
-The profile therefore contains the API key in plaintext and should be readable
-only by its user. PCM is raw 24 kHz signed 16-bit little-endian audio for this
-endpoint and allows incremental playback. See Agent Speak's complete
-[`openai-http-provider.toml`](https://github.com/4piu/agent-speak/blob/master/examples/openai-http-provider.toml)
-example and OpenAI's official
-[text-to-speech guide](https://developers.openai.com/api/docs/guides/text-to-speech).
-Validate and run the complete profile with `agent-speak validate --config
-<PATH>` and `agent-speak serve --config <PATH>`.
+The API key is necessarily present in the host configuration and initialization
+frame. Keep the file private. The provider redacts the key from diagnostics,
+keeps owned copies in zeroizing memory, and never persists it. A process with
+the same user privileges may still be able to inspect another process's memory;
+that is an operating-system boundary, not a protocol guarantee.
 
-## Privacy, billing, and cancellation
+## Audio, privacy, and billing
 
-Synthesis text is sent to the configured service. Complete responses are kept
-in memory; incremental PCM/MP3/Opus/AAC/FLAC uses bounded buffers and
-backpressure. The provider does not log request or response bodies and writes
-no cache or operational data. Consult the selected service for its retention
-and privacy policy.
+The provider sends synthesis text to the configured service. It validates WAV
+and PCM itself. Encoded audio is relayed unchanged; the downstream host performs
+the single validation and decoding pass. Incremental delivery uses bounded
+buffers and backpressure.
 
-Each synthesis may be billable. The provider never retries it automatically.
-Cancellation closes the local HTTP request promptly, but it cannot prove that a
-remote service stopped inference or billing.
+Every synthesis may be billable, so the provider sends exactly one HTTP request
+and never retries automatically. Cancellation promptly closes its local request,
+but cannot prove that a remote service stopped inference or billing. Consult the
+service for model/voice availability, privacy, retention, pricing, and licenses.
 
-## Voice and service licenses
+## Build
 
-Voice-manifest IDs, display names, and descriptions reject all Unicode control
-characters so catalog output remains safe to render. Entries describe a remote
-service resource, not content licensed
-by this provider. Users are responsible for the selected endpoint's model,
-voice, content, consent, and usage terms. The provider does not accept service
-licenses on a user's behalf.
+Rust 1.88 or newer is required:
 
-## Packaging
+```sh
+cargo build --release --locked
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets --all-features -- -D warnings
+```
 
-Tagged releases build native Windows, macOS, and Linux archives containing the
-provider, this README, the specification, and `LICENSE`. Each archive has a
-SHA-256 checksum; the release also carries corresponding source and a CycloneDX
-SBOM. No engine, model, voice, credential, or provider configuration is bundled.
-Artifacts are unsigned unless their release notes state otherwise.
+The executable has no Python, OpenSSL, model, or voice-asset prerequisite.
+Tagged releases contain native Windows, macOS, and Linux archives plus checksums
+and an SBOM.
 
-See [the provider specification](docs/SPEC.md) for the complete normative
-behavior.
+See the [provider specification](docs/SPEC.md) and the host-neutral
+[UtterPipe v2 specification](https://github.com/4piu/utterpipe/blob/main/docs/SPEC.md).
 
-The provider uses Apache-2.0. The UtterPipe name remains provisional until
-public name clearance.
+Licensed under Apache-2.0.

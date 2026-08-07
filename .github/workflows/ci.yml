@@ -43,4 +43,4 @@ jobs:
       - name: Smoke-test standalone diagnostics
         run: |
           cargo run --locked -- info
-          cargo run --locked -- doctor --base-url http://127.0.0.1:7788/v1
+          cargo run --locked -- doctor --base-url http://127.0.0.1:7788/v1 --model test-model --voice test-voice
