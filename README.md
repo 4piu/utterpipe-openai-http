@@ -10,6 +10,23 @@ complete PCM16 RIFF/WAVE, incremental raw PCM16, or unchanged
 MP3/Ogg Opus/AAC/FLAC with complete or incremental delivery. Redirects and
 proxies are disabled.
 
+## Install
+
+After the first tagged release, install the latest checksum-verified executable
+for the current user:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.ps1 | iex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.ps1))) -Uninstall
+```
+
+Use `--uninstall` or the second PowerShell command to remove the executable.
+Provider configuration and credentials are never stored by the installer.
+
 ## Build
 
 Rust 1.88 or newer is required.
