@@ -31,6 +31,8 @@ pub enum HttpAudioFormat {
     Pcm,
     Mp3,
     Opus,
+    Aac,
+    Flac,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -211,7 +213,11 @@ impl ProviderOptions {
 
     fn resolve_pcm_metadata(&self, endpoint: &Url) -> Result<Option<PcmMetadata>, ConfigError> {
         match self.http_audio_format {
-            HttpAudioFormat::Wav | HttpAudioFormat::Mp3 | HttpAudioFormat::Opus => {
+            HttpAudioFormat::Wav
+            | HttpAudioFormat::Mp3
+            | HttpAudioFormat::Opus
+            | HttpAudioFormat::Aac
+            | HttpAudioFormat::Flac => {
                 if self.pcm_sample_rate_hz.is_some() || self.pcm_channels.is_some() {
                     return Err(ConfigError::Invalid(
                         "pcm_sample_rate_hz and pcm_channels require http_audio_format = pcm",
@@ -472,7 +478,7 @@ pub fn options_schema() -> Value {
         "properties": {
             "base_url": {"type": "string", "minLength": 1},
             "transport": {"enum": ["loopback_http", "remote_https"], "default": "loopback_http"},
-            "http_audio_format": {"enum": ["wav", "pcm", "mp3", "opus"], "default": "wav"},
+            "http_audio_format": {"enum": ["wav", "pcm", "mp3", "opus", "aac", "flac"], "default": "wav"},
             "pcm_sample_rate_hz": {"type": "integer", "minimum": 8000, "maximum": 96000},
             "pcm_channels": {"type": "integer", "minimum": 1, "maximum": 2},
             "api_key_env": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]{0,127}$"},

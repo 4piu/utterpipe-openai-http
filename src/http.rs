@@ -104,6 +104,8 @@ pub async fn synthesize(
         HttpAudioFormat::Pcm => ("pcm", "application/octet-stream"),
         HttpAudioFormat::Mp3 => ("mp3", "audio/mpeg"),
         HttpAudioFormat::Opus => ("opus", "audio/ogg"),
+        HttpAudioFormat::Aac => ("aac", "audio/aac"),
+        HttpAudioFormat::Flac => ("flac", "audio/flac"),
     };
     let request_body = SpeechRequest {
         model: &config.model_id,
@@ -146,7 +148,12 @@ pub async fn synthesize(
                     .ok_or(SynthesisError::InvalidAudio)?;
                 stream_pcm(response, config.max_audio_bytes, metadata, audio_sender).await
             }
-            HttpAudioFormat::Mp3 | HttpAudioFormat::Opus if config.incremental => {
+            HttpAudioFormat::Mp3
+            | HttpAudioFormat::Opus
+            | HttpAudioFormat::Aac
+            | HttpAudioFormat::Flac
+                if config.incremental =>
+            {
                 stream_encoded(
                     response,
                     config.max_audio_bytes,
@@ -155,7 +162,10 @@ pub async fn synthesize(
                 )
                 .await
             }
-            HttpAudioFormat::Mp3 | HttpAudioFormat::Opus => {
+            HttpAudioFormat::Mp3
+            | HttpAudioFormat::Opus
+            | HttpAudioFormat::Aac
+            | HttpAudioFormat::Flac => {
                 read_complete_encoded(
                     response,
                     config.max_audio_bytes,
@@ -207,7 +217,7 @@ async fn read_complete_encoded(
 ) -> Result<SynthesisOutput, SynthesisError> {
     debug_assert!(matches!(
         format,
-        HttpAudioFormat::Mp3 | HttpAudioFormat::Opus
+        HttpAudioFormat::Mp3 | HttpAudioFormat::Opus | HttpAudioFormat::Aac | HttpAudioFormat::Flac
     ));
     let capacity = response
         .content_length()
@@ -295,7 +305,7 @@ async fn stream_encoded(
 ) -> Result<SynthesisOutput, SynthesisError> {
     debug_assert!(matches!(
         format,
-        HttpAudioFormat::Mp3 | HttpAudioFormat::Opus
+        HttpAudioFormat::Mp3 | HttpAudioFormat::Opus | HttpAudioFormat::Aac | HttpAudioFormat::Flac
     ));
     let mut byte_length = 0_usize;
     let mut frame_count = 0_usize;

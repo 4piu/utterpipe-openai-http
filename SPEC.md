@@ -34,7 +34,7 @@ smallest widely implemented subset.
 - Explicit opt-in and disclosure for remote HTTPS.
 - Bearer credentials referenced by environment-variable name.
 - Bounded complete WAV, incremental raw PCM16, or complete/incremental native
-  MP3 and Ogg Opus relay.
+  MP3, Ogg Opus, AAC, and FLAC relay.
 - Fast cancellation of the local HTTP request.
 - Configured voice manifest because OpenAI speech compatibility has no standard
   voice-list endpoint.
@@ -49,7 +49,6 @@ smallest widely implemented subset.
   per-call voices, custom CAs, insecure TLS, redirects, or proxy support.
 - Automatic retries of a potentially billable synthesis request.
 - Decoding, codec validation, or transcoding audio responses.
-- AAC or FLAC transport in protocol v1.
 
 ## 4. Upstream contract and compatibility claim
 
@@ -66,7 +65,7 @@ Authorization: Bearer <resolved secret>   # only when configured
   "model": "<initialized model_id>",
   "input": "<synthesis text>",
   "voice": "<initialized voice_id>",
-  "response_format": "<wav-pcm-mp3-or-opus>"
+  "response_format": "<wav-pcm-mp3-opus-aac-or-flac>"
 }
 ```
 
@@ -86,20 +85,20 @@ little-endian audio without a header. For exactly
 known 24 kHz mono metadata. An OpenAI-compatible endpoint must explicitly
 configure its PCM rate and channel count because the body cannot declare them.
 
-With `http_audio_format = "mp3"` or `"opus"`, it requests the same OpenAI
-`response_format`, sends `Accept: audio/mpeg` or `Accept: audio/ogg`, and relays
-the HTTP entity-body bytes unchanged as `audio/mpeg` or
-`audio/ogg;codecs=opus`. The host's delivery preference chooses complete or
-incremental delivery. In incremental mode, the provider removes HTTP transfer
-framing and promptly forwards each nonempty entity-body range, splitting only
-to satisfy UtterPipe's 1 MiB frame limit. It does not parse ID3, MPEG frames,
-Ogg pages, Opus packets, or codec metadata. UtterPipe frame boundaries have no
-codec significance.
+With `http_audio_format = "mp3"`, `"opus"`, `"aac"`, or `"flac"`, it requests
+the same OpenAI `response_format`, sends the corresponding `Accept` value
+`audio/mpeg`, `audio/ogg`, `audio/aac`, or `audio/flac`, and relays the HTTP
+entity-body bytes unchanged using the registered UtterPipe media type. The
+host's delivery preference chooses complete or incremental delivery. In
+incremental mode, the provider removes HTTP transfer framing and promptly
+forwards each nonempty entity-body range, splitting only to satisfy UtterPipe's
+1 MiB frame limit. It does not parse containers, codec frames, packets, or codec
+metadata. UtterPipe frame boundaries have no codec significance.
 
 Compatibility means an endpoint implements the selected branch of this
 contract. It does not imply OpenAI model names, built-in voice names, pricing,
 retention, authentication, discovery, error shape, or service quality. All
-AAC, FLAC, and other fields remain outside the required common subset.
+Other fields remain outside the required common subset.
 
 ## 5. Technology choice
 
@@ -177,6 +176,8 @@ Hello capability and delivery declaration:
   },
   "delivery_modes": ["incremental", "complete"],
   "audio_formats": [
+    "audio/flac",
+    "audio/aac",
     "audio/ogg;codecs=opus",
     "audio/mpeg",
     "audio/pcm;codec=pcm_s16le",
@@ -198,7 +199,7 @@ The complete v1 options table is:
 | --- | --- | --- | --- | --- |
 | `base_url` | string | yes | — | Absolute URL ending at an API root such as `http://127.0.0.1:7788/v1`; no credentials, query, or fragment |
 | `transport` | string enum | no | `loopback_http` | `loopback_http` or `remote_https` |
-| `http_audio_format` | string enum | no | `wav` | `wav`, `pcm`, `mp3`, or `opus`; MP3 and Opus support complete and incremental delivery |
+| `http_audio_format` | string enum | no | `wav` | `wav`, `pcm`, `mp3`, `opus`, `aac`, or `flac`; encoded formats support complete and incremental delivery |
 | `pcm_sample_rate_hz` | integer | conditional | official PCM: `24000` | `8000..96000`; both PCM metadata fields are required in PCM mode and forbidden otherwise |
 | `pcm_channels` | integer | conditional | official PCM: `1` | `1` or `2`; both PCM metadata fields are required in PCM mode and forbidden otherwise |
 | `api_key_env` | string | no | omitted | Environment-variable name matching `[A-Z_][A-Z0-9_]{0,127}` |
@@ -316,8 +317,9 @@ outside this provider and performs no mutation.
 Initialization validates options, endpoint policy, credential availability,
 model/voice IDs, and host acceptance of the delivery/format selected by
 `http_audio_format`. WAV selects complete delivery, PCM selects incremental
-delivery, and MP3/Opus select the host's first accepted delivery preference. It
-creates an HTTP client, but does not resolve DNS, connect, or send a request.
+delivery, and MP3/Opus/AAC/FLAC select the host's first accepted delivery
+preference. It creates an HTTP client, but does not resolve DNS, connect, or
+send a request.
 This selection is mandatory for runtime sessions. A management session performs
 no synthesis and may negotiate the host's complete PCM16 WAV pair independently
 so validation and catalog operations do not require an incremental consumer.
@@ -362,16 +364,16 @@ Every frame is aligned to `channels * 2` bytes. An empty response or incomplete
 final sample frame is `synthesis_failed`; the terminal response reports exact
 cumulative byte and frame counts and is followed by no audio.
 
-In MP3 and Opus modes, the provider performs transport validation only: TLS,
-HTTP status, redirects, transfer decoding, deadline, declared and cumulative
-wire-byte limits, and exact relayed byte/frame counts. Complete delivery reads
-the bounded entity body and emits one frame. Incremental delivery uses the same
-bounded four-frame backpressure channel as PCM and forwards bytes before HTTP
-completion without alignment or codec inspection. Empty bodies fail. The
-terminal metadata omits sample rate and channels because both formats are
-self-describing. Agent Speak is responsible for the single codec/container
-validation and decoding pass, decoded-duration limit, and decoded playback
-queue.
+In MP3, Opus, AAC, and FLAC modes, the provider performs transport validation
+only: TLS, HTTP status, redirects, transfer decoding, deadline, declared and
+cumulative wire-byte limits, and exact relayed byte/frame counts. Complete
+delivery reads the bounded entity body and emits one frame. Incremental delivery
+uses the same bounded four-frame backpressure channel as PCM and forwards bytes
+before HTTP completion without alignment or codec inspection. Empty bodies
+fail. Terminal metadata omits sample rate and channels because the streams are
+self-describing. The downstream host is responsible for the single
+codec/container validation and decoding pass, decoded-duration limit, and
+decoded playback queue.
 
 The provider does not transcode. A server that ignores the selected
 `response_format`, returns compressed/non-PCM WAV in WAV mode, or returns PCM
@@ -497,9 +499,9 @@ addition to common provider conformance:
   boundaries, sample alignment, cumulative counts, and bounded frame sizes;
 - compressed WAV, malformed RIFF, trailing/truncated body, and oversized output
   rejection;
-- MP3 and Ogg Opus complete/incremental exact byte relay, arbitrary HTTP and
-  UtterPipe boundaries, prompt first-frame delivery, counts, and empty-body
-  rejection (codec validity is a host test);
+- MP3, Ogg Opus, AAC, and FLAC complete/incremental exact byte relay, arbitrary
+  HTTP and UtterPipe boundaries, prompt first-frame delivery, counts, and
+  empty-body rejection (codec validity is a host test);
 - connect, header, stalled-body, and total timeouts;
 - no retry after server observes a request;
 - cancellation before connect, during upload, before headers, and during body;
@@ -518,8 +520,9 @@ addition to common provider conformance:
 Local implementation uses the provisional UtterPipe prefix and Apache-2.0. WAV
 remains the default complete-delivery compatibility path; explicit PCM mode
 uses genuine incremental delivery because the upstream response exposes raw
-samples while generation is still in progress. MP3 and Ogg Opus are relayed
-unchanged in either host-selected delivery mode; downstream owns decoding.
+samples while generation is still in progress. MP3, Ogg Opus, AAC, and FLAC are
+relayed unchanged in either host-selected delivery mode; downstream owns
+decoding.
 
 No OpenAI API key or paid integration test is required for the first
 implementation. Optional official-endpoint tests, if later added, must be

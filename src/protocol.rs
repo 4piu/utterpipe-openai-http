@@ -35,6 +35,8 @@ const WAV_FORMAT: &str = "audio/wav;codec=pcm_s16le";
 const PCM_FORMAT: &str = "audio/pcm;codec=pcm_s16le";
 const MP3_FORMAT: &str = "audio/mpeg";
 const OGG_OPUS_FORMAT: &str = "audio/ogg;codecs=opus";
+const AAC_FORMAT: &str = "audio/aac";
+const FLAC_FORMAT: &str = "audio/flac";
 
 #[derive(Debug, Error)]
 pub enum ProtocolFailure {
@@ -708,7 +710,7 @@ fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
                 "voice_import": false
             },
             "delivery_modes": ["incremental", "complete"],
-            "audio_formats": [OGG_OPUS_FORMAT, MP3_FORMAT, PCM_FORMAT, WAV_FORMAT],
+            "audio_formats": [FLAC_FORMAT, AAC_FORMAT, OGG_OPUS_FORMAT, MP3_FORMAT, PCM_FORMAT, WAV_FORMAT],
             "options_schema": options_schema()
         }),
     ))
@@ -810,6 +812,8 @@ fn negotiate_delivery(
         HttpAudioFormat::Pcm => (PCM_FORMAT, false, true, "incremental raw PCM16"),
         HttpAudioFormat::Mp3 => (MP3_FORMAT, true, true, "MP3"),
         HttpAudioFormat::Opus => (OGG_OPUS_FORMAT, true, true, "Ogg Opus"),
+        HttpAudioFormat::Aac => (AAC_FORMAT, true, true, "AAC"),
+        HttpAudioFormat::Flac => (FLAC_FORMAT, true, true, "FLAC"),
     };
     let accepts_format = params
         .accepted_audio_formats
@@ -997,6 +1001,8 @@ fn http_format_name(format: HttpAudioFormat) -> &'static str {
         HttpAudioFormat::Pcm => PCM_FORMAT,
         HttpAudioFormat::Mp3 => MP3_FORMAT,
         HttpAudioFormat::Opus => OGG_OPUS_FORMAT,
+        HttpAudioFormat::Aac => AAC_FORMAT,
+        HttpAudioFormat::Flac => FLAC_FORMAT,
     }
 }
 

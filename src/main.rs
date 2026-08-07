@@ -64,6 +64,8 @@ enum HttpAudioFormatArg {
     Pcm,
     Mp3,
     Opus,
+    Aac,
+    Flac,
 }
 
 impl From<HttpAudioFormatArg> for HttpAudioFormat {
@@ -73,6 +75,8 @@ impl From<HttpAudioFormatArg> for HttpAudioFormat {
             HttpAudioFormatArg::Pcm => Self::Pcm,
             HttpAudioFormatArg::Mp3 => Self::Mp3,
             HttpAudioFormatArg::Opus => Self::Opus,
+            HttpAudioFormatArg::Aac => Self::Aac,
+            HttpAudioFormatArg::Flac => Self::Flac,
         }
     }
 }
