@@ -3,6 +3,8 @@
 `utterpipe-openai-http` is a small, self-contained provider that adapts an
 OpenAI-compatible `POST /v1/audio/speech` endpoint to the UtterPipe TTS Provider
 Protocol. It supervises no service and downloads no models.
+It is a generic building block for any compatible UtterPipe host and does not
+depend on Agent Speak.
 
 The provider accepts either an explicitly loopback HTTP endpoint or an
 explicitly remote HTTPS endpoint. It sends one non-retried request and accepts
