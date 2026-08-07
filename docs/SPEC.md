@@ -132,7 +132,7 @@ Rejected alternatives:
 - Python would make a tiny HTTP adapter depend on an interpreter/environment;
 - curl subprocesses expose more mutable environment/configuration and complicate
   cancellation, byte limits, and portable error handling;
-- an engine-specific HTTP implementation inside Agent Speak defeats provider
+- embedding engine-specific HTTP code inside a host defeats provider
   independence.
 
 ## 6. Platform artifacts
@@ -229,7 +229,7 @@ hello and validates the same rules itself during initialization.
 
 Options are fixed for the process session. `speed` demonstrates the
 provider-specific control mechanism; it is not a per-request field and cannot
-be changed by synthesis text or an MCP caller.
+be changed by synthesis text or a runtime caller.
 
 ## 9. Endpoint validation
 
@@ -441,7 +441,7 @@ utterpipe-openai-http voices --voice <ID> [--voice <ID> ...]
 utterpipe-openai-http protocol --stdio
 ```
 
-The direct CLI cannot read Agent Speak TOML, accepts no provider configuration
+The direct CLI cannot read host-specific configuration, accepts no provider configuration
 file of its own, and persists no settings. Non-secret diagnostic inputs may be
 supplied as explicit flags; credentials remain environment references. Existing
 files are never modified.

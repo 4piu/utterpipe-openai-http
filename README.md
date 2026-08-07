@@ -3,8 +3,8 @@
 `utterpipe-openai-http` is a small, self-contained provider that adapts an
 OpenAI-compatible `POST /v1/audio/speech` endpoint to the UtterPipe TTS Provider
 Protocol. It supervises no service and downloads no models.
-It is a generic building block for any compatible UtterPipe host and does not
-depend on Agent Speak.
+All service settings arrive from the launching UtterPipe host during session
+initialization.
 
 The provider accepts either an explicitly loopback HTTP endpoint or an
 explicitly remote HTTPS endpoint. It sends one non-retried request and accepts
@@ -23,10 +23,22 @@ curl -fsSL https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/ins
 
 ```powershell
 irm https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.ps1 | iex
+```
+
+The default destinations are `${XDG_BIN_HOME:-$HOME/.local/bin}` on Unix and
+`%LOCALAPPDATA%\Programs\UtterPipe\bin` on Windows. Agent Speak discovers the
+provider there through `PATH`, or beside its own executable.
+
+Remove the executable with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.sh | sh -s -- --uninstall
+```
+
+```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/4piu/utterpipe-openai-http/main/install.ps1))) -Uninstall
 ```
 
-Use `--uninstall` or the second PowerShell command to remove the executable.
 Provider configuration and credentials are never stored by the installer.
 
 ## Build
@@ -106,6 +118,43 @@ command argument, TOML field, or voice manifest.
 The voice list is a configured display manifest. OpenAI-compatible speech APIs
 do not define portable voice discovery; the initialized voice ID is always
 included even when absent from the manifest.
+
+## Use with Agent Speak
+
+The following `[tts]` portion targets OpenAI's official speech endpoint with its
+current `gpt-4o-mini-tts` model and `coral` voice. The same provider also works
+with a compatible endpoint by changing the provider options.
+
+```toml
+schema_version = 1
+
+[tts]
+enabled = true
+backend = "utterpipe-openai-http"
+model_id = "gpt-4o-mini-tts"
+voice_id = "coral"
+maximum_characters = 500
+provider_environment = ["OPENAI_TTS_API_KEY"]
+
+[tts.provider_options]
+base_url = "https://api.openai.com/v1"
+transport = "remote_https"
+http_audio_format = "pcm"
+api_key_env = "OPENAI_TTS_API_KEY"
+instructions = "Speak clearly and naturally."
+voices = [{ id = "coral", name = "Coral", languages = ["en"] }]
+```
+
+The variable named by `api_key_env` must also be allowlisted in
+`provider_environment`; Agent Speak passes its value from the launching MCP
+host's environment and does not load `.env` files. PCM is raw 24 kHz signed
+16-bit little-endian audio for this endpoint and allows incremental playback.
+See Agent Speak's complete
+[`openai-http-provider.toml`](https://github.com/4piu/agent-speak/blob/master/examples/openai-http-provider.toml)
+example and OpenAI's official
+[text-to-speech guide](https://developers.openai.com/api/docs/guides/text-to-speech).
+Validate and run the complete profile with `agent-speak validate --config
+<PATH>` and `agent-speak serve --config <PATH>`.
 
 ## Privacy, billing, and cancellation
 
