@@ -134,7 +134,8 @@ SHA-256 checksum; the release also carries corresponding source and a CycloneDX
 SBOM. No engine, model, voice, credential, or provider configuration is bundled.
 Artifacts are unsigned unless their release notes state otherwise.
 
-See [SPEC.md](SPEC.md) for the complete normative provider behavior.
+See [the provider specification](docs/SPEC.md) for the complete normative
+behavior.
 
 The provider uses Apache-2.0. The UtterPipe name remains provisional until
 public name clearance.
