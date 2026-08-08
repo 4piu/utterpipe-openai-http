@@ -139,7 +139,8 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 The executable has no Python, OpenSSL, model, or voice-asset prerequisite.
 Tagged releases contain native Windows, macOS, and Linux archives plus checksums
-and an SBOM.
+and an SBOM. See the [third-party notices](THIRD_PARTY_NOTICES.md) and exact
+[release-integrity status](docs/release-integrity.md).
 
 See the [provider specification](docs/SPEC.md) and the host-neutral
 [UtterPipe v1 specification](https://github.com/4piu/utterpipe/blob/main/docs/SPEC.md).

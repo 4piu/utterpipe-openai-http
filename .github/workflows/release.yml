@@ -65,7 +65,8 @@ jobs:
           dist="$GITHUB_WORKSPACE/dist"
           mkdir -p "$package_root" "$dist"
           cp "target/$TARGET/release/utterpipe-openai-http" "$package_root/"
-          cp README.md LICENSE install.sh install.ps1 "$package_root/"
+          cp README.md THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.html \
+            LICENSE install.sh install.ps1 "$package_root/"
           cp -R docs "$package_root/"
 
           archive="$dist/$ARCHIVE_NAME.tar.gz"
@@ -124,7 +125,8 @@ jobs:
           $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
           New-Item -ItemType Directory -Force -Path $packageRoot, $dist | Out-Null
           Copy-Item "target/$env:TARGET/release/utterpipe-openai-http.exe" $packageRoot
-          Copy-Item "README.md", "LICENSE", "install.sh", "install.ps1" $packageRoot
+          Copy-Item "README.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.html", `
+            "LICENSE", "install.sh", "install.ps1" $packageRoot
           Copy-Item "docs" $packageRoot -Recurse
 
           $archive = Join-Path $dist "$env:ARCHIVE_NAME.zip"
@@ -159,6 +161,14 @@ jobs:
       - name: Package source and CycloneDX SBOM
         shell: bash
         run: |
+          cargo fetch --locked
+          cargo install cargo-about --version 0.9.1 --features cli --locked
+          cargo about generate --locked --offline --fail --all-features \
+            about.hbs --output-file "$RUNNER_TEMP/THIRD_PARTY_LICENSES.generated.html"
+          tr -d '\r' < "$RUNNER_TEMP/THIRD_PARTY_LICENSES.generated.html" \
+            > "$RUNNER_TEMP/THIRD_PARTY_LICENSES.normalized.html"
+          cmp THIRD_PARTY_LICENSES.html "$RUNNER_TEMP/THIRD_PARTY_LICENSES.normalized.html"
+
           archive_name="utterpipe-openai-http-$GITHUB_REF_NAME-source"
           mkdir -p dist
           tar --exclude-vcs --exclude=target --exclude=dist \
