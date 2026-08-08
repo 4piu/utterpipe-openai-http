@@ -102,17 +102,21 @@ async fn run() -> Result<(), String> {
             let options = ProviderOptions {
                 base_url,
                 model,
-                voice,
                 transport: transport.into(),
                 pcm_sample_rate_hz,
                 pcm_channels,
                 api_key: None,
-                speed,
-                instructions,
             };
             options
                 .validate_and_resolve()
                 .map_err(|error| error.public_message().to_owned())?;
+            utterpipe_openai_http::config::UtteranceOptions {
+                voice: Some(voice),
+                speed,
+                instructions,
+            }
+            .validate()
+            .map_err(|error| error.public_message().to_owned())?;
             println!("ready: local endpoint policy and options are valid");
             if network {
                 println!(

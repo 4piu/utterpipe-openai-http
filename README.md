@@ -5,8 +5,9 @@
 service or model and stores no configuration.
 
 It supports complete WAV, incremental raw PCM16, and complete or incremental
-MP3, Ogg Opus, AAC, and FLAC. The host chooses one exact delivery/format pair;
-the provider requests that format upstream and relays the result. Redirects,
+MP3, Ogg Opus, AAC, and FLAC. The host chooses one initialized exact
+delivery/format pair for every synthesis; the provider requests that format
+upstream and relays the result. Redirects,
 proxies, and automatic retries are disabled.
 
 ## Install
@@ -56,26 +57,23 @@ These are provider-specific options supplied by an UtterPipe host:
 | --- | --- | --- |
 | `base_url` | yes | API root ending in `/v1` |
 | `model` | yes | Upstream speech model string |
-| `voice` | yes | Upstream voice string |
 | `transport` | no | `loopback_http` (default) or `remote_https` |
 | `api_key` | no | Bearer credential |
 | `pcm_sample_rate_hz`, `pcm_channels` | conditional | Raw PCM metadata for compatible endpoints; configure both |
-| `speed` | no | Default speed from 0.25 through 4.0 |
-| `instructions` | no | Default delivery guidance, up to 2,048 characters |
 
 `loopback_http` accepts only an IP literal in `127.0.0.0/8` or `::1`.
 `remote_https` must be selected explicitly. URLs cannot contain credentials,
 queries, fragments, or dot segments.
 
-The output format is not a provider option. The downstream host offers only
-formats it can consume, and UtterPipe negotiation selects the first compatible
-pair. For raw PCM from the exact official OpenAI endpoint, the provider knows
+The output format is not a provider option. Initialization resolves the
+host-offered formats this provider can serve, then each synthesis request names
+one exact member of that set. For raw PCM from the exact official OpenAI endpoint, the provider knows
 the documented 24 kHz mono layout. Other compatible endpoints must configure
 both PCM metadata fields if PCM should be selectable.
 
-`speed` and `instructions` may also be sent per utterance. A per-call value
-replaces the configured default for that request only. The host decides which
-of these options an agent is allowed to control.
+`voice`, `speed`, and `instructions` are per-utterance options. The host may
+send configured defaults on every request, then allow an agent to override
+selected keys for that request only; omitted voice defaults to `alloy`.
 
 OpenAI-compatible speech APIs have no portable model or voice catalog, so this
 provider does not invent one. Configure the identifiers documented by your
@@ -86,17 +84,26 @@ service.
 ```toml
 schema_version = 1
 
+# Selects the provider and host-side synthesis policy.
 [tts]
 enabled = true
 backend = "utterpipe-openai-http"
 maximum_characters = 500
 agent_utterance_options = ["instructions", "speed"]
+audio_deliveries = [
+  { mode = "incremental", format = "audio/ogg;codecs=opus" },
+  { mode = "complete", format = "audio/wav;codec=pcm_s16le" },
+]
 
+# Fixes endpoint and model settings for the provider process.
 [tts.provider_options]
 base_url = "https://api.openai.com/v1"
 transport = "remote_https"
 api_key = "replace-with-service-api-key"
 model = "gpt-4o-mini-tts"
+
+# Sets per-request defaults that authorized agent values may override.
+[tts.utterance_options]
 voice = "coral"
 speed = 1.0
 instructions = "Speak clearly and naturally."

@@ -1,7 +1,7 @@
 use std::{fmt, path::Path, time::Duration};
 
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Number, Value, json};
@@ -82,9 +82,7 @@ struct RuntimeState {
     max_text_code_points: usize,
     max_audio_bytes: usize,
     synthesis_timeout: Duration,
-    delivery: Delivery,
-    audio_format: &'static str,
-    upstream_format: HttpAudioFormat,
+    audio_deliveries: Vec<AudioDelivery>,
 }
 
 struct ActiveSynthesis {
@@ -166,7 +164,7 @@ struct ManagementInitializeParams {
     provider_options: Value,
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AudioDelivery {
     mode: String,
@@ -185,6 +183,7 @@ struct Limits {
 #[serde(deny_unknown_fields)]
 struct SynthesisParams {
     text: String,
+    audio_delivery: AudioDelivery,
     #[serde(default)]
     utterance_options: Map<String, Value>,
 }
@@ -485,11 +484,7 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                     match chosen_session {
                         Session::Runtime => match initialize_runtime(&request.params) {
                             Ok(state) => {
-                                let delivery_mode = match state.delivery {
-                                    Delivery::Complete => "complete",
-                                    Delivery::Incremental => "incremental",
-                                };
-                                let audio_format = state.audio_format;
+                                let audio_deliveries = state.audio_deliveries.clone();
                                 let schema = utterance_options_schema();
                                 let digest = utterance_schema_digest(&schema)
                                     .map_err(|_| ProtocolFailure::TaskFailed)?;
@@ -500,10 +495,7 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                                     &request.id,
                                     json!({
                                         "ready": true,
-                                        "audio_delivery": {
-                                            "mode": delivery_mode,
-                                            "format": audio_format
-                                        },
+                                        "audio_deliveries": audio_deliveries,
                                         "utterance_options_schema": schema,
                                         "utterance_options_schema_digest": digest
                                     }),
@@ -569,6 +561,20 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                             }
                         };
                         let state = runtime.as_ref().ok_or(ProtocolFailure::TaskFailed)?;
+                        let Some((delivery, upstream_format)) =
+                            selected_delivery(&state.audio_deliveries, &params.audio_delivery)
+                        else {
+                            write_error(
+                                &mut stdout,
+                                &request.id,
+                                &WireError::new(
+                                    "unsupported_audio_delivery",
+                                    "requested audio delivery is unavailable in this runtime",
+                                ),
+                            )
+                            .await?;
+                            continue;
+                        };
                         let Ok(utterance_options): Result<UtteranceOptions, _> =
                             serde_json::from_value(Value::Object(params.utterance_options.clone()))
                         else {
@@ -614,14 +620,13 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                         let cancellation = CancellationToken::new();
                         let synthesis_config = SynthesisConfig {
                             resolved: state.resolved.clone(),
-                            audio_format: state.upstream_format,
-                            speed: utterance_options.speed.or(state.resolved.speed),
-                            instructions: utterance_options
-                                .instructions
-                                .or_else(|| state.resolved.instructions.clone()),
+                            audio_format: upstream_format,
+                            voice: utterance_options.voice.unwrap_or_else(|| "alloy".into()),
+                            speed: utterance_options.speed,
+                            instructions: utterance_options.instructions,
                             max_audio_bytes: state.max_audio_bytes,
                             timeout: state.synthesis_timeout,
-                            incremental: state.delivery == Delivery::Incremental,
+                            incremental: delivery == Delivery::Incremental,
                         };
                         let task_cancellation = cancellation.clone();
                         let (audio_sender, chunks) = tokio::sync::mpsc::channel(4);
@@ -638,9 +643,11 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                             id: request.id,
                             cancellation,
                             cancellation_deadline: None,
-                            delivery: state.delivery,
-                            audio_format: state.audio_format,
-                            pcm_metadata: state.resolved.pcm_metadata,
+                            delivery,
+                            audio_format: http_format_name(upstream_format),
+                            pcm_metadata: (upstream_format == HttpAudioFormat::Pcm)
+                                .then_some(state.resolved.pcm_metadata)
+                                .flatten(),
                             chunks,
                             chunks_closed: false,
                             began: false,
@@ -860,16 +867,14 @@ fn initialize_runtime(params: &Value) -> Result<RuntimeState, WireError> {
     let resolved = options
         .validate_and_resolve()
         .map_err(|error| WireError::new("invalid_provider_options", error.public_message()))?;
-    let (delivery, audio_format, upstream_format) = negotiate_delivery(&resolved, &params)?;
+    let audio_deliveries = resolve_audio_deliveries(&resolved, &params)?;
 
     Ok(RuntimeState {
         resolved,
         max_text_code_points,
         max_audio_bytes,
         synthesis_timeout,
-        delivery,
-        audio_format,
-        upstream_format,
+        audio_deliveries,
     })
 }
 
@@ -892,10 +897,10 @@ fn initialize_management(params: &Value) -> Result<ManagementOptions, WireError>
     Ok(options)
 }
 
-fn negotiate_delivery(
+fn resolve_audio_deliveries(
     resolved: &ResolvedOptions,
     params: &RuntimeInitializeParams,
-) -> Result<(Delivery, &'static str, HttpAudioFormat), WireError> {
+) -> Result<Vec<AudioDelivery>, WireError> {
     if params.accepted_audio_deliveries.is_empty()
         || params
             .accepted_audio_deliveries
@@ -908,21 +913,51 @@ fn negotiate_delivery(
             "accepted audio deliveries must be nonempty and unique",
         ));
     }
-    for candidate in &params.accepted_audio_deliveries {
-        if let Some((delivery, format)) = delivery_pair(candidate) {
-            if format == HttpAudioFormat::Pcm && resolved.pcm_metadata.is_none() {
-                return Err(WireError::new(
-                    "invalid_provider_options",
-                    "pcm_sample_rate_hz and pcm_channels are required when raw PCM is selected",
-                ));
-            }
-            return Ok((delivery, http_format_name(format), format));
-        }
+    if params
+        .accepted_audio_deliveries
+        .iter()
+        .any(|candidate| delivery_pair(candidate).is_none())
+    {
+        return Err(WireError::new(
+            "invalid_message",
+            "accepted audio deliveries contain an unsupported pair",
+        ));
     }
-    Err(WireError::new(
-        "invalid_message",
-        "the host did not offer a compatible audio delivery",
-    ))
+    let audio_deliveries: Vec<_> = params
+        .accepted_audio_deliveries
+        .iter()
+        .filter(|candidate| {
+            delivery_pair(candidate).is_some_and(|(_, format)| {
+                format != HttpAudioFormat::Pcm || resolved.pcm_metadata.is_some()
+            })
+        })
+        .cloned()
+        .collect();
+    if audio_deliveries.is_empty() {
+        if params.accepted_audio_deliveries.iter().any(|candidate| {
+            delivery_pair(candidate).is_some_and(|(_, format)| format == HttpAudioFormat::Pcm)
+        }) {
+            return Err(WireError::new(
+                "invalid_provider_options",
+                "pcm_sample_rate_hz and pcm_channels are required when raw PCM is offered",
+            ));
+        }
+        return Err(WireError::new(
+            "invalid_message",
+            "the host did not offer a compatible audio delivery",
+        ));
+    }
+    Ok(audio_deliveries)
+}
+
+fn selected_delivery(
+    available: &[AudioDelivery],
+    requested: &AudioDelivery,
+) -> Option<(Delivery, HttpAudioFormat)> {
+    available
+        .contains(requested)
+        .then(|| delivery_pair(requested))
+        .flatten()
 }
 
 fn supported_audio_deliveries() -> Value {

@@ -44,7 +44,6 @@ pub struct PcmMetadata {
 pub struct ProviderOptions {
     pub base_url: String,
     pub model: String,
-    pub voice: String,
     #[serde(default)]
     pub transport: Transport,
     #[serde(
@@ -65,18 +64,6 @@ pub struct ProviderOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub api_key: Option<SecretString>,
-    #[serde(
-        default,
-        deserialize_with = "optional_non_null",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub speed: Option<f64>,
-    #[serde(
-        default,
-        deserialize_with = "optional_non_null",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub instructions: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -87,8 +74,6 @@ pub struct ManagementOptions {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub model: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
-    pub voice: Option<String>,
-    #[serde(default, deserialize_with = "optional_non_null")]
     pub transport: Option<Transport>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub pcm_sample_rate_hz: Option<u32>,
@@ -96,15 +81,13 @@ pub struct ManagementOptions {
     pub pcm_channels: Option<u16>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub api_key: Option<SecretString>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub speed: Option<f64>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub instructions: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UtteranceOptions {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub voice: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub speed: Option<f64>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -147,10 +130,7 @@ pub struct ResolvedOptions {
     pub client: reqwest::Client,
     pub api_key: Option<Arc<SecretString>>,
     pub model: String,
-    pub voice: String,
     pub pcm_metadata: Option<PcmMetadata>,
-    pub speed: Option<f64>,
-    pub instructions: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -182,18 +162,6 @@ impl ProviderOptions {
         let endpoint = validate_endpoint(&self.base_url, self.transport)?;
         let pcm_metadata = self.resolve_pcm_metadata(&endpoint)?;
         validate_identifier("model", &self.model)?;
-        validate_identifier("voice", &self.voice)?;
-
-        if let Some(speed) = self.speed
-            && (!speed.is_finite() || !(0.25..=4.0).contains(&speed))
-        {
-            return Err(ConfigError::Invalid(
-                "speed must be a finite number from 0.25 through 4.0",
-            ));
-        }
-        if let Some(instructions) = &self.instructions {
-            validate_text_field("instructions", instructions, 1, 2_048)?;
-        }
         let api_key = match &self.api_key {
             Some(value) => {
                 validate_text_field("api_key", value.as_str(), 1, 4_096)?;
@@ -215,10 +183,7 @@ impl ProviderOptions {
             client,
             api_key,
             model: self.model.clone(),
-            voice: self.voice.clone(),
             pcm_metadata,
-            speed: self.speed,
-            instructions: self.instructions.clone(),
         })
     }
 
@@ -261,9 +226,6 @@ impl ManagementOptions {
         if self.model.is_none() {
             missing.push("model");
         }
-        if self.voice.is_none() {
-            missing.push("voice");
-        }
         missing
     }
 
@@ -275,19 +237,6 @@ impl ManagementOptions {
     pub fn validate_partial(&self) -> Result<(), ConfigError> {
         if let Some(model) = &self.model {
             validate_identifier("model", model)?;
-        }
-        if let Some(voice) = &self.voice {
-            validate_identifier("voice", voice)?;
-        }
-        if let Some(speed) = self.speed
-            && (!speed.is_finite() || !(0.25..=4.0).contains(&speed))
-        {
-            return Err(ConfigError::Invalid(
-                "speed must be a finite number from 0.25 through 4.0",
-            ));
-        }
-        if let Some(instructions) = &self.instructions {
-            validate_text_field("instructions", instructions, 1, 2_048)?;
         }
         if let Some(api_key) = &self.api_key {
             validate_text_field("api_key", api_key.as_str(), 1, 4_096)?;
@@ -323,6 +272,9 @@ impl UtteranceOptions {
     ///
     /// Returns [`ConfigError`] when an option is outside its advertised schema.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(voice) = &self.voice {
+            validate_identifier("voice", voice)?;
+        }
         if let Some(speed) = self.speed
             && (!speed.is_finite() || !(0.25..=4.0).contains(&speed))
         {
@@ -488,7 +440,7 @@ fn reject_raw_dot_segments(raw: &str) -> Result<(), ConfigError> {
 #[must_use]
 fn options_schema(required: bool) -> Value {
     let required = if required {
-        json!(["base_url", "model", "voice"])
+        json!(["base_url", "model"])
     } else {
         json!([])
     };
@@ -500,13 +452,10 @@ fn options_schema(required: bool) -> Value {
         "properties": {
             "base_url": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
             "model": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
-            "voice": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
             "transport": {"enum": ["loopback_http", "remote_https"], "default": "loopback_http"},
             "pcm_sample_rate_hz": {"type": "integer", "minimum": 8000, "maximum": 96000},
             "pcm_channels": {"type": "integer", "minimum": 1, "maximum": 2},
             "api_key": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$", "writeOnly": true},
-            "speed": {"type": "number", "minimum": 0.25, "maximum": 4.0},
-            "instructions": {"type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"}
         }
     })
 }
@@ -529,6 +478,18 @@ pub fn utterance_options_schema() -> Value {
         "additionalProperties": false,
         "maxProperties": 64,
         "properties": {
+            "voice": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "title": "Voice",
+                "description": "Selects the upstream service voice for this utterance.",
+                "x-utterpipe": {
+                    "default_behavior": "Omission uses the provider's alloy voice.",
+                    "use_when": "Use when a different configured service voice should speak this utterance.",
+                    "omit_when": "Omit when the alloy voice is suitable."
+                }
+            },
             "speed": {
                 "type": "number",
                 "minimum": 0.25,
@@ -536,9 +497,9 @@ pub fn utterance_options_schema() -> Value {
                 "title": "Speaking speed",
                 "description": "Controls the speech speed for this utterance.",
                 "x-utterpipe": {
-                    "default_behavior": "Omission uses the configured provider speed or the service default.",
+                    "default_behavior": "Omission uses the service-default speed.",
                     "use_when": "Use when this utterance should be spoken faster or slower.",
-                    "omit_when": "Omit when the configured or service-default speed is suitable."
+                    "omit_when": "Omit when the service-default speed is suitable."
                 }
             },
             "instructions": {
@@ -548,7 +509,7 @@ pub fn utterance_options_schema() -> Value {
                 "title": "Voice instructions",
                 "description": "Natural-language delivery guidance for this utterance when supported by the selected model.",
                 "x-utterpipe": {
-                    "default_behavior": "Omission uses the configured provider instructions or no extra guidance.",
+                    "default_behavior": "Omission sends no extra delivery guidance.",
                     "use_when": "Use to request a particular tone, emotion, pacing, or delivery style.",
                     "omit_when": "Omit when no utterance-specific delivery guidance is needed."
                 }
@@ -565,13 +526,10 @@ mod tests {
         ProviderOptions {
             base_url: base_url.to_owned(),
             model: "gpt-4o-mini-tts".to_owned(),
-            voice: "alloy".to_owned(),
             transport,
             pcm_sample_rate_hz: None,
             pcm_channels: None,
             api_key: None,
-            speed: None,
-            instructions: None,
         }
     }
 
@@ -628,17 +586,14 @@ mod tests {
         let error = serde_json::from_value::<ProviderOptions>(json!({
             "base_url": "http://127.0.0.1/v1",
             "model": "model",
-            "voice": "voice",
             "unknown": true
         }));
         assert!(error.is_err());
 
         for value in [
-            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "api_key":null}),
-            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "speed":null}),
-            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "instructions":null}),
-            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "pcm_sample_rate_hz":null}),
-            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "voice":"voice", "pcm_channels":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "api_key":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "pcm_sample_rate_hz":null}),
+            json!({"base_url":"http://127.0.0.1/v1", "model":"model", "pcm_channels":null}),
         ] {
             assert!(serde_json::from_value::<ProviderOptions>(value).is_err());
         }
@@ -733,7 +688,7 @@ mod tests {
     fn schemas_separate_runtime_management_and_utterance_options() {
         assert_eq!(
             provider_options_schema()["required"],
-            json!(["base_url", "model", "voice"])
+            json!(["base_url", "model"])
         );
         assert_eq!(management_options_schema()["required"], json!([]));
         assert_eq!(
@@ -741,6 +696,7 @@ mod tests {
             true
         );
         assert!(utterance_options_schema()["properties"]["speed"]["x-utterpipe"].is_object());
+        assert!(utterance_options_schema()["properties"]["voice"]["x-utterpipe"].is_object());
     }
 
     #[test]

@@ -29,16 +29,15 @@ Accept: <selected response media type>
 {
   "model":"<configured model>",
   "input":"<utterance text>",
-  "voice":"<configured voice>",
+  "voice":"<requested voice or alloy>",
   "response_format":"<selected upstream format>",
   "speed":1.0,
   "instructions":"optional guidance"
 }
 ```
 
-`speed` and `instructions` are omitted when neither fixed configuration nor the
-current utterance supplies them. No other vendor-specific request members are
-sent.
+`speed` and `instructions` are omitted when the current utterance does not
+supply them. No other vendor-specific request members are sent.
 
 Compatibility with this provider means an endpoint implements the selected
 branch of this request/response contract. It does not imply common model names,
@@ -72,9 +71,10 @@ The provider advertises these exact registered audio pairs, in this order:
 | complete, incremental | `audio/aac` | `aac` | `audio/aac` |
 | complete, incremental | `audio/flac` | `flac` | `audio/flac` |
 
-Runtime initialization selects the first host-offered compatible exact pair.
-Provider options do not independently select the wire format. Raw PCM is
-compatible only when its sample metadata can be resolved.
+Runtime initialization returns the nonempty order-preserving subset of
+host-offered exact pairs it can serve. Every synthesis selects one returned
+pair. Provider options do not independently select the wire format. Raw PCM is
+available only when its sample metadata can be resolved.
 
 ## 3. Provider options
 
@@ -84,15 +84,12 @@ Runtime options form a closed object:
 | --- | --- | --- | --- |
 | `base_url` | string | yes | Absolute compatible API root; rules below |
 | `model` | string | yes | 1–256 code points; no Unicode controls |
-| `voice` | string | yes | 1–256 code points; no Unicode controls |
 | `transport` | string | no | `loopback_http`; alternatively `remote_https` |
 | `pcm_sample_rate_hz` | integer | conditional | 8,000–96,000; supplied with `pcm_channels` |
 | `pcm_channels` | integer | conditional | 1 or 2; supplied with `pcm_sample_rate_hz` |
 | `api_key` | string | no | 1–4,096 code points; no Unicode controls; `writeOnly` |
-| `speed` | number | no | finite 0.25–4.0 |
-| `instructions` | string | no | 1–2,048 code points; no Unicode controls |
 
-The runtime schema requires `base_url`, `model`, and `voice`. The management
+The runtime schema requires `base_url` and `model`. The management
 schema contains the same properties but accepts `{}`. Unknown members and
 explicit `null` values are errors.
 
@@ -124,30 +121,30 @@ send a request. Only synthesis contacts the endpoint.
 
 Runtime initialization returns an `utterpipe.utterance-options/1` schema with:
 
+- `voice`: string from 1 through 256 code points; omission uses `alloy`;
 - `speed`: finite number from 0.25 through 4.0;
 - `instructions`: string from 1 through 2,048 code points.
 
-Both are optional. A value present on `synthesis.start` replaces the matching
-fixed provider option for that request only. Omission uses the fixed value, or
-omits the upstream member when no fixed value exists. A request never changes
-later requests or process state.
+All are optional. The host may send its configured defaults and per-call
+overrides together on `synthesis.start`; omission uses the documented provider
+behavior. A request never changes later requests or process state.
 
 The provider validates the entire utterance-options object before network I/O.
 Unknown members, explicit nulls, and invalid values return
 `invalid_utterance_options`. These options cannot change endpoint, credential,
-model, voice, delivery pair, storage, or service-management state.
+model, delivery pair, storage, or service-management state.
 
 ## 5. Initialization and management
 
 Runtime initialization validates complete provider options, nonzero negotiated
 limits, distinct absolute data/cache roots, and a nonempty duplicate-free audio
-offer. It builds a network-idle HTTP client and returns the selected exact pair,
-the resolved utterance schema, and its JCS SHA-256 digest.
+offer. It builds a network-idle HTTP client and returns its resolved exact-pair
+set, the resolved utterance schema, and its JCS SHA-256 digest.
 
 Management initialization accepts partial provider options and returns ready
 without audio negotiation. `provider.validate` is local and read-only. It
-returns `incomplete` with a bounded issue when `base_url`, `model`, or `voice`
-is missing; otherwise it returns `ready`. Unsupported catalog, prepare, remove,
+returns `incomplete` with a bounded issue when `base_url` or `model` is missing;
+otherwise it returns `ready`. Unsupported catalog, prepare, remove,
 and import methods return `method_not_supported`.
 
 The provider writes nothing beneath `data_dir` or `cache_dir`. Any number of

@@ -17,6 +17,7 @@ struct ProviderProcess {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    delivery: Option<Value>,
 }
 
 impl ProviderProcess {
@@ -32,6 +33,7 @@ impl ProviderProcess {
             stdin: child.stdin.take().expect("provider stdin"),
             stdout: child.stdout.take().expect("provider stdout"),
             child,
+            delivery: None,
         }
     }
 
@@ -94,10 +96,7 @@ impl ProviderProcess {
             &json!({
                 "base_url": base_url,
                 "model": "mock-model",
-                "voice": "mock-voice",
-                "transport": "loopback_http",
-                "speed": 1.25,
-                "instructions": "Speak clearly."
+                "transport": "loopback_http"
             }),
             "complete",
             "audio/wav;codec=pcm_s16le",
@@ -129,14 +128,9 @@ impl ProviderProcess {
             }),
         );
         let response = self.response();
-        assert_eq!(
-            response["result"]["audio_delivery"]["mode"],
-            expected_delivery
-        );
-        assert_eq!(
-            response["result"]["audio_delivery"]["format"],
-            expected_format
-        );
+        let selected = json!({"mode":expected_delivery,"format":expected_format});
+        assert_eq!(response["result"]["audio_deliveries"], json!([selected]));
+        self.delivery = Some(selected);
         assert!(response["result"]["utterance_options_schema"].is_object());
         assert!(
             response["result"]["utterance_options_schema_digest"]
@@ -161,7 +155,6 @@ impl ProviderProcess {
                 "provider_options": {
                     "base_url": base_url,
                     "model": "mock-model",
-                    "voice": "mock-voice",
                     "transport": "loopback_http"
                 },
                 "limits": {
@@ -175,8 +168,9 @@ impl ProviderProcess {
             }),
         );
         let response = self.response();
-        assert_eq!(response["result"]["audio_delivery"]["mode"], delivery);
-        assert_eq!(response["result"]["audio_delivery"]["format"], wire_format);
+        let selected = json!({"mode":delivery,"format":wire_format});
+        assert_eq!(response["result"]["audio_deliveries"], json!([selected]));
+        self.delivery = Some(selected);
     }
 
     fn initialize_management(&mut self, base_url: &str, temp: &TempDir) {
@@ -189,12 +183,25 @@ impl ProviderProcess {
                 "provider_options": {
                     "base_url": base_url,
                     "model": "mock-model",
-                    "voice": "mock-voice",
                     "transport": "loopback_http"
                 }
             }),
         );
         assert_eq!(self.response()["result"]["ready"], true);
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn start(&mut self, id: &str, text: &str, utterance_options: Value) {
+        let delivery = self.delivery.clone().expect("runtime initialized");
+        self.request(
+            id,
+            "synthesis.start",
+            json!({
+                "text": text,
+                "audio_delivery": delivery,
+                "utterance_options": utterance_options
+            }),
+        );
     }
 
     fn shutdown(mut self) {
@@ -316,15 +323,13 @@ fn complete_synthesis_uses_exact_http_contract_and_reuses_process() {
     provider.hello("runtime");
     provider.initialize(&format!("http://{address}/v1"), &temp);
 
-    provider.request(
+    provider.start(
         "synth",
-        "synthesis.start",
+        "Hello, mock service.",
         json!({
-            "text": "Hello, mock service.",
-            "utterance_options": {
-                "speed": 1.5,
-                "instructions": "Use a warm tone."
-            }
+            "voice": "mock-voice",
+            "speed": 1.5,
+            "instructions": "Use a warm tone."
         }),
     );
     let response = provider.response();
@@ -405,7 +410,6 @@ fn pcm_synthesis_delivers_aligned_audio_before_http_completion() {
         &json!({
             "base_url": format!("http://{address}/v1"),
             "model": "mock-model",
-            "voice": "mock-voice",
             "transport": "loopback_http",
             "pcm_sample_rate_hz": 24000,
             "pcm_channels": 1
@@ -413,10 +417,10 @@ fn pcm_synthesis_delivers_aligned_audio_before_http_completion() {
         "incremental",
         "audio/pcm;codec=pcm_s16le",
     );
-    provider.request(
+    provider.start(
         "synth",
-        "synthesis.start",
-        json!({"text": "Stream this response."}),
+        "Stream this response.",
+        json!({"voice":"mock-voice"}),
     );
 
     let begin = provider.response();
@@ -500,7 +504,7 @@ fn mp3_synthesis_relays_arbitrary_chunks_before_http_completion() {
         "incremental",
         "audio/mpeg",
     );
-    provider.request("synth", "synthesis.start", json!({"text": "compressed"}));
+    provider.start("synth", "compressed", json!({"voice":"mock-voice"}));
     let begin = provider.response();
     assert_eq!(
         begin["params"],
@@ -569,7 +573,7 @@ fn complete_ogg_opus_is_one_unmodified_audio_frame() {
         "complete",
         "audio/ogg;codecs=opus",
     );
-    provider.request("synth", "synthesis.start", json!({"text": "compressed"}));
+    provider.start("synth", "compressed", json!({"voice":"mock-voice"}));
     let terminal = provider.response();
     assert_eq!(terminal["result"]["audio"]["byte_length"], expected.len());
     assert!(terminal["result"]["audio"].get("channels").is_none());
@@ -627,7 +631,7 @@ fn aac_and_flac_use_exact_http_contract_and_relay_bytes() {
             "complete",
             wire_format,
         );
-        provider.request("synth", "synthesis.start", json!({"text": "encoded"}));
+        provider.start("synth", "encoded", json!({"voice":"mock-voice"}));
         let terminal = provider.response();
         assert_eq!(terminal["result"]["audio"]["format"], wire_format);
         assert_eq!(terminal["result"]["audio"]["byte_length"], expected.len());
@@ -664,6 +668,94 @@ fn compressed_formats_each_negotiate_complete_and_incremental() {
 }
 
 #[test]
+fn one_runtime_can_switch_exact_delivery_per_synthesis() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        for expected_format in ["opus", "pcm"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, body) = read_http_request(&mut stream);
+            assert_eq!(body["response_format"], expected_format);
+            let (content_type, audio): (&str, Vec<u8>) = if expected_format == "opus" {
+                ("audio/ogg", b"OggS\0per-request-opus".to_vec())
+            } else {
+                ("application/octet-stream", vec![0, 0, 100, 0])
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                audio.len()
+            )
+            .unwrap();
+            stream.write_all(&audio).unwrap();
+        }
+    });
+
+    let temp = TempDir::new().unwrap();
+    let mut provider = ProviderProcess::spawn();
+    provider.hello("runtime");
+    provider.request(
+        "init",
+        "session.initialize",
+        json!({
+            "data_dir": temp.path().join("data").to_string_lossy(),
+            "cache_dir": temp.path().join("cache").to_string_lossy(),
+            "provider_options": {
+                "base_url": format!("http://{address}/v1"),
+                "model": "mock-model",
+                "transport": "loopback_http",
+                "pcm_sample_rate_hz": 24000,
+                "pcm_channels": 1
+            },
+            "limits": {
+                "max_text_code_points": 4096,
+                "max_audio_bytes": 1_048_576,
+                "synthesis_timeout_ms": 5000
+            },
+            "accepted_audio_deliveries": [
+                {"mode":"complete", "format":"audio/ogg;codecs=opus"},
+                {"mode":"incremental", "format":"audio/pcm;codec=pcm_s16le"}
+            ]
+        }),
+    );
+    let initialized = provider.response();
+    assert_eq!(
+        initialized["result"]["audio_deliveries"],
+        json!([
+            {"mode":"complete", "format":"audio/ogg;codecs=opus"},
+            {"mode":"incremental", "format":"audio/pcm;codec=pcm_s16le"}
+        ])
+    );
+
+    provider.delivery = Some(json!({
+        "mode":"complete", "format":"audio/ogg;codecs=opus"
+    }));
+    provider.start("ogg", "encoded", json!({"voice":"alloy"}));
+    let ogg = provider.response();
+    assert_eq!(ogg["result"]["audio"]["format"], "audio/ogg;codecs=opus");
+    assert!(ogg["result"]["audio"].get("sample_rate_hz").is_none());
+    assert_eq!(read_frame(&mut provider.stdout).0, AUDIO);
+
+    provider.delivery = Some(json!({
+        "mode":"incremental", "format":"audio/pcm;codec=pcm_s16le"
+    }));
+    provider.start("pcm", "raw", json!({"voice":"alloy"}));
+    let begin = provider.response();
+    assert_eq!(begin["event"], "synthesis.audio_begin");
+    assert_eq!(begin["params"]["sample_rate_hz"], 24_000);
+    assert_eq!(read_frame(&mut provider.stdout).0, AUDIO);
+    let terminal = provider.response();
+    assert_eq!(
+        terminal["result"]["audio"]["format"],
+        "audio/pcm;codec=pcm_s16le"
+    );
+    assert_eq!(terminal["result"]["audio"]["sample_rate_hz"], 24_000);
+
+    provider.shutdown();
+    server.join().unwrap();
+}
+
+#[test]
 fn invalid_utterance_options_are_rejected_before_network_access() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -672,10 +764,10 @@ fn invalid_utterance_options_are_rejected_before_network_access() {
     let mut provider = ProviderProcess::spawn();
     provider.hello("runtime");
     provider.initialize(&base_url, &temp);
-    provider.request(
+    provider.start(
         "synth",
-        "synthesis.start",
-        json!({"text":"do not send", "utterance_options":{"speed":10}}),
+        "do not send",
+        json!({"voice":"mock-voice","speed":10}),
     );
     assert_eq!(
         provider.response()["error"]["code"],
@@ -701,8 +793,7 @@ fn custom_endpoint_requires_metadata_when_pcm_is_negotiated() {
             "cache_dir": temp.path().join("cache").to_string_lossy(),
             "provider_options": {
                 "base_url": base_url,
-                "model": "mock-model",
-                "voice": "mock-voice"
+                "model": "mock-model"
             },
             "limits": {
                 "max_text_code_points": 4096,
@@ -743,10 +834,10 @@ fn complete_synthesis_accepts_streaming_wav_length_sentinels() {
     let mut provider = ProviderProcess::spawn();
     provider.hello("runtime");
     provider.initialize(&format!("http://{address}/v1"), &temp);
-    provider.request(
+    provider.start(
         "synth",
-        "synthesis.start",
-        json!({"text": "Streaming WAV sentinel test."}),
+        "Streaming WAV sentinel test.",
+        json!({"voice":"mock-voice"}),
     );
     let response = provider.response();
     assert_eq!(
@@ -792,15 +883,15 @@ fn cancellation_is_responsive_and_process_remains_reusable() {
     let mut provider = ProviderProcess::spawn();
     provider.hello("runtime");
     provider.initialize(&format!("http://{address}/v1"), &temp);
-    provider.request("synth", "synthesis.start", json!({"text": "Cancel this."}));
+    provider.start("synth", "Cancel this.", json!({"voice":"mock-voice"}));
     request_receiver
         .recv_timeout(Duration::from_secs(3))
         .unwrap();
 
-    provider.request(
+    provider.start(
         "second-synth",
-        "synthesis.start",
-        json!({"text": "This must not be queued."}),
+        "This must not be queued.",
+        json!({"voice":"mock-voice"}),
     );
     let busy = provider.response();
     assert_eq!(busy["id"], "second-synth");
@@ -814,10 +905,10 @@ fn cancellation_is_responsive_and_process_remains_reusable() {
     assert_eq!(terminal["id"], "synth");
     assert_eq!(terminal["error"]["code"], "cancelled");
 
-    provider.request(
+    provider.start(
         "replacement-synth",
-        "synthesis.start",
-        json!({"text": "This request uses a fresh connection."}),
+        "This request uses a fresh connection.",
+        json!({"voice":"mock-voice"}),
     );
     assert_eq!(
         provider.response()["id"],
@@ -868,7 +959,6 @@ fn credential_and_server_error_body_are_redacted_without_retry() {
             "provider_options": {
                 "base_url": format!("http://{address}/v1"),
                 "model": "mock-model",
-                "voice": "mock-voice",
                 "transport": "loopback_http",
                 "api_key": SECRET
             },
@@ -882,8 +972,10 @@ fn credential_and_server_error_body_are_redacted_without_retry() {
             ]
         }),
     );
-    assert_eq!(provider.response()["result"]["ready"], true);
-    provider.request("synth", "synthesis.start", json!({"text": SPOKEN}));
+    let initialized = provider.response();
+    assert_eq!(initialized["result"]["ready"], true);
+    provider.delivery = Some(initialized["result"]["audio_deliveries"][0].clone());
+    provider.start("synth", SPOKEN, json!({"voice":"mock-voice"}));
     let terminal = provider.response();
     assert_eq!(terminal["error"]["code"], "authentication_failed");
     let rendered = terminal.to_string();

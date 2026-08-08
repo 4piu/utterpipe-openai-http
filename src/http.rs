@@ -19,6 +19,7 @@ pub const MAX_INCREMENTAL_FRAME_BYTES: usize = 1_048_576;
 pub struct SynthesisConfig {
     pub resolved: ResolvedOptions,
     pub audio_format: HttpAudioFormat,
+    pub voice: String,
     pub speed: Option<f64>,
     pub instructions: Option<String>,
     pub max_audio_bytes: usize,
@@ -115,7 +116,7 @@ pub async fn synthesize(
     let request_body = SpeechRequest {
         model: &config.resolved.model,
         input: &text,
-        voice: &config.resolved.voice,
+        voice: &config.voice,
         response_format,
         speed: config.speed,
         instructions: config.instructions.as_deref(),
