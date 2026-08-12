@@ -1,4 +1,4 @@
-# UtterPipe OpenAI-compatible HTTP
+# UtterPipe OpenAI HTTP — text-to-speech endpoint provider
 
 `utterpipe-openai-http` lets an [UtterPipe](https://github.com/4piu/utterpipe)
 host such as [Agent Speak](https://github.com/4piu/agent-speak) use a service
