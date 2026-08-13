@@ -40,8 +40,8 @@ utterpipe-openai-http info
 
 If you use the Agent Speak VS Code extension, run **Agent Speak: Open Provider
 Folder** and copy the installed `utterpipe-openai-http` executable there
-(`utterpipe-openai-http.exe` on Windows). This is the reliable location for the
-extension's isolated runtime, regardless of the `PATH` that VS Code inherited.
+(`utterpipe-openai-http.exe` on Windows). The extension checks this managed
+folder before inherited `PATH`, making provider selection predictable.
 Use `command -v utterpipe-openai-http` on macOS/Linux or
 `(Get-Command utterpipe-openai-http).Source` in PowerShell to locate it.
 
@@ -49,7 +49,7 @@ Install Agent Speak separately if needed, then create its complete starter
 profile:
 
 ```sh
-agent-speak init --output ./agent-speak.toml
+agent-speak config create --output ./.agent-speak.toml
 ```
 
 In that file, replace the generated `[tts]` section with this minimal remote
@@ -82,14 +82,14 @@ file private. It is not logged or persisted separately by this provider.
 Validate the profile and provider without contacting the speech service:
 
 ```sh
-agent-speak validate --config ./agent-speak.toml
+agent-speak validate --config ./.agent-speak.toml
 ```
 
 Configure your MCP client to launch Agent Speak with an **absolute** profile
 path:
 
 ```text
-agent-speak serve --config /absolute/path/to/agent-speak.toml
+agent-speak serve --config /absolute/path/to/.agent-speak.toml
 ```
 
 After the MCP server starts, call `get_audio_capabilities`, then call
