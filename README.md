@@ -58,7 +58,7 @@ HTTPS configuration (including both nested `tts` tables):
 ```toml
 [tts]
 enabled = true
-backend = "utterpipe-openai-http"
+provider = "utterpipe-openai-http"
 maximum_characters = 500
 agent_utterance_options = []
 audio_deliveries = [
