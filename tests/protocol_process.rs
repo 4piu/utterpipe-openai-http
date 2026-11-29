@@ -433,7 +433,7 @@ fn pcm_synthesis_delivers_aligned_audio_before_http_completion() {
     while returned_audio.len() < 6 {
         let (kind, payload) = read_frame(&mut provider.stdout);
         assert_eq!(kind, AUDIO);
-        assert!(!payload.is_empty());
+        assert_ne!(payload.len(), 0);
         assert_eq!(payload.len() % 2, 0);
         returned_audio.extend_from_slice(&payload);
         returned_frames += 1;
