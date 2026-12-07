@@ -71,9 +71,11 @@ async fn main() {
             1
         }
     };
-    if code != 0 {
-        std::process::exit(code);
-    }
+    // Exit explicitly: returning would wait for Tokio's blocking stdin
+    // reader, so a provider that answered `session.shutdown` would linger
+    // until the host closed stdin (v1 §16).
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    std::process::exit(code);
 }
 
 async fn run() -> Result<(), String> {
