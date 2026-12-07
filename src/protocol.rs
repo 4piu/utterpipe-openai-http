@@ -24,6 +24,8 @@ use crate::{
     http::{self, SynthesisConfig, SynthesisError, SynthesisOutput},
 };
 
+mod v2;
+
 const MAGIC: &[u8; 4] = b"UTP1";
 const CONTROL_KIND: u8 = 0x01;
 const AUDIO_KIND: u8 = 0x02;
@@ -137,6 +139,18 @@ struct HelloParams {
     session: String,
     utterance_schema_profiles: Vec<String>,
     host: HostIdentity,
+    /// Major 2 only (SPEC-V2 §7); a v1 host omits it.
+    #[serde(default)]
+    extensions: Vec<ExtensionOffer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtensionOffer {
+    name: String,
+    versions: Vec<u64>,
+    #[serde(default)]
+    required: bool,
 }
 
 #[derive(Deserialize)]
@@ -203,14 +217,49 @@ struct CancelParams {
 ///
 #[allow(clippy::too_many_lines)]
 pub async fn run_stdio() -> Result<(), ProtocolFailure> {
-    let stdin = tokio::io::stdin();
+    let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
+    // Hello comes first, in UTP1, in every major. Read it here, before any
+    // task exists, so a major-2 session can take stdin over.
+    let chosen = loop {
+        let Some(value) = read_frame(&mut stdin).await? else {
+            return Ok(());
+        };
+        let request = match parse_request(&value) {
+            Ok(request) => request,
+            Err((Some(id), error)) => {
+                write_error(&mut stdout, &id, &error).await?;
+                continue;
+            }
+            Err((None, _)) => return Err(ProtocolFailure::InvalidControl),
+        };
+        if request.method != "protocol.hello" {
+            write_error(
+                &mut stdout,
+                &request.id,
+                &WireError::new("invalid_state", "protocol hello must be the first request"),
+            )
+            .await?;
+            continue;
+        }
+        match handle_hello(&request.params) {
+            Ok((chosen, 2, result)) => {
+                write_result(&mut stdout, &request.id, result).await?;
+                return v2::run(stdin, stdout, chosen).await;
+            }
+            Ok((chosen, _, result)) => {
+                write_result(&mut stdout, &request.id, result).await?;
+                break chosen;
+            }
+            Err(error) => write_error(&mut stdout, &request.id, &error).await?,
+        }
+    };
     let (input_sender, mut input_receiver) = tokio::sync::mpsc::channel(8);
     let input_task = tokio::spawn(async move {
         read_input(stdin, input_sender).await;
     });
 
-    let mut session = None;
+    let chosen_session = chosen;
     let mut initialized = false;
     let mut runtime = None;
     let mut management = None;
@@ -414,40 +463,14 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                 }
 
                 if request.method == "protocol.hello" {
-                    if session.is_some() {
-                        write_error(
-                            &mut stdout,
-                            &request.id,
-                            &WireError::new(
-                                "invalid_state",
-                                "protocol hello was already completed",
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                    match handle_hello(&request.params) {
-                        Ok((chosen_session, result)) => {
-                            session = Some(chosen_session);
-                            write_result(&mut stdout, &request.id, result).await?;
-                        }
-                        Err(error) => write_error(&mut stdout, &request.id, &error).await?,
-                    }
-                    continue;
-                }
-
-                let Some(chosen_session) = session else {
                     write_error(
                         &mut stdout,
                         &request.id,
-                        &WireError::new(
-                            "invalid_state",
-                            "protocol hello must be the first request",
-                        ),
+                        &WireError::new("invalid_state", "protocol hello was already completed"),
                     )
                     .await?;
                     continue;
-                };
+                }
 
                 if request.method == "session.shutdown" {
                     if let Err(error) = require_empty_params(&request.params) {
@@ -553,108 +576,30 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                         }
                     }
                     (Session::Runtime, "synthesis.start") => {
-                        let params: SynthesisParams = match decode_params(&request.params) {
-                            Ok(params) => params,
-                            Err(error) => {
-                                write_error(&mut stdout, &request.id, &error).await?;
-                                continue;
-                            }
-                        };
                         let state = runtime.as_ref().ok_or(ProtocolFailure::TaskFailed)?;
-                        let Some((delivery, upstream_format)) =
-                            selected_delivery(&state.audio_deliveries, &params.audio_delivery)
-                        else {
-                            write_error(
-                                &mut stdout,
-                                &request.id,
-                                &WireError::new(
-                                    "unsupported_audio_delivery",
-                                    "requested audio delivery is unavailable in this runtime",
-                                ),
-                            )
-                            .await?;
-                            continue;
-                        };
-                        let Ok(utterance_options): Result<UtteranceOptions, _> =
-                            serde_json::from_value(Value::Object(params.utterance_options.clone()))
-                        else {
-                            write_error(
-                                &mut stdout,
-                                &request.id,
-                                &WireError::new(
-                                    "invalid_utterance_options",
-                                    "utterance options do not match the resolved schema",
-                                ),
-                            )
-                            .await?;
-                            continue;
-                        };
-                        if utterance_options.validate().is_err() {
-                            write_error(
-                                &mut stdout,
-                                &request.id,
-                                &WireError::new(
-                                    "invalid_utterance_options",
-                                    "utterance options do not match the resolved schema",
-                                ),
-                            )
-                            .await?;
-                            continue;
+                        match validate_synthesis(&request.params, state) {
+                            Ok(job) => {
+                                let (delivery, format) = (job.delivery, job.format);
+                                let (cancellation, chunks, task) = spawn_synthesis(job, state);
+                                active = Some(ActiveSynthesis {
+                                    id: request.id,
+                                    cancellation,
+                                    cancellation_deadline: None,
+                                    delivery,
+                                    audio_format: http_format_name(format),
+                                    pcm_metadata: (format == HttpAudioFormat::Pcm)
+                                        .then_some(state.resolved.pcm_metadata)
+                                        .flatten(),
+                                    chunks,
+                                    chunks_closed: false,
+                                    began: false,
+                                    sent_bytes: 0,
+                                    sent_frames: 0,
+                                    task,
+                                });
+                            }
+                            Err(error) => write_error(&mut stdout, &request.id, &error).await?,
                         }
-                        let text_length = params.text.chars().count();
-                        if text_length == 0
-                            || text_length > state.max_text_code_points
-                            || params.text.contains('\0')
-                        {
-                            write_error(
-                                &mut stdout,
-                                &request.id,
-                                &WireError::new(
-                                    "invalid_text",
-                                    "text is empty or exceeds the negotiated code-point limit",
-                                ),
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let cancellation = CancellationToken::new();
-                        let synthesis_config = SynthesisConfig {
-                            resolved: state.resolved.clone(),
-                            audio_format: upstream_format,
-                            voice: utterance_options.voice.unwrap_or_else(|| "alloy".into()),
-                            speed: utterance_options.speed,
-                            instructions: utterance_options.instructions,
-                            max_audio_bytes: state.max_audio_bytes,
-                            timeout: state.synthesis_timeout,
-                            incremental: delivery == Delivery::Incremental,
-                        };
-                        let task_cancellation = cancellation.clone();
-                        let (audio_sender, chunks) = tokio::sync::mpsc::channel(4);
-                        let task = tokio::spawn(async move {
-                            http::synthesize(
-                                synthesis_config,
-                                params.text,
-                                task_cancellation,
-                                audio_sender,
-                            )
-                            .await
-                        });
-                        active = Some(ActiveSynthesis {
-                            id: request.id,
-                            cancellation,
-                            cancellation_deadline: None,
-                            delivery,
-                            audio_format: http_format_name(upstream_format),
-                            pcm_metadata: (upstream_format == HttpAudioFormat::Pcm)
-                                .then_some(state.resolved.pcm_metadata)
-                                .flatten(),
-                            chunks,
-                            chunks_closed: false,
-                            began: false,
-                            sent_bytes: 0,
-                            sent_frames: 0,
-                            task,
-                        });
                     }
                     (Session::Runtime, "synthesis.cancel") => {
                         if let Err(error) = decode_params::<CancelParams>(&request.params) {
@@ -669,27 +614,8 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
                             write_error(&mut stdout, &request.id, &error).await?;
                         } else {
                             let options = management.as_ref().ok_or(ProtocolFailure::TaskFailed)?;
-                            let missing = options.missing_required_options();
-                            let (status, issues) = if missing.is_empty() {
-                                ("ready", Vec::new())
-                            } else {
-                                let names = missing.join(", ");
-                                (
-                                    "incomplete",
-                                    vec![json!({
-                                        "severity": "error",
-                                        "code": "missing_required_options",
-                                        "message": format!("Required provider options are missing: {names}"),
-                                        "remediation": format!("Configure these provider options: {names}")
-                                    })],
-                                )
-                            };
-                            write_result(
-                                &mut stdout,
-                                &request.id,
-                                json!({"status": status, "issues": issues}),
-                            )
-                            .await?;
+                            write_result(&mut stdout, &request.id, validation_result(options))
+                                .await?;
                         }
                     }
                     (
@@ -743,7 +669,86 @@ pub async fn run_stdio() -> Result<(), ProtocolFailure> {
     }
 }
 
-fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
+/// A validated `synthesis.start`.
+struct SynthesisJob {
+    text: String,
+    delivery: Delivery,
+    format: HttpAudioFormat,
+    utterance: UtteranceOptions,
+}
+
+/// `synthesis.start` checks in v1 order: params, delivery, utterance options,
+/// then text.
+fn validate_synthesis(params: &Value, state: &RuntimeState) -> Result<SynthesisJob, WireError> {
+    let params: SynthesisParams = decode_params(params)?;
+    let (delivery, format) = selected_delivery(&state.audio_deliveries, &params.audio_delivery)
+        .ok_or_else(|| {
+            WireError::new(
+                "unsupported_audio_delivery",
+                "requested audio delivery is unavailable in this runtime",
+            )
+        })?;
+    let invalid_options = || {
+        WireError::new(
+            "invalid_utterance_options",
+            "utterance options do not match the resolved schema",
+        )
+    };
+    let utterance: UtteranceOptions =
+        serde_json::from_value(Value::Object(params.utterance_options))
+            .map_err(|_| invalid_options())?;
+    utterance.validate().map_err(|_| invalid_options())?;
+    let text_length = params.text.chars().count();
+    if text_length == 0 || text_length > state.max_text_code_points || params.text.contains('\0') {
+        return Err(WireError::new(
+            "invalid_text",
+            "text is empty or exceeds the negotiated code-point limit",
+        ));
+    }
+    Ok(SynthesisJob {
+        text: params.text,
+        delivery,
+        format,
+        utterance,
+    })
+}
+
+type SynthesisTask = JoinHandle<Result<SynthesisOutput, SynthesisError>>;
+
+/// Starts one upstream request; it stops on the token or its own deadline.
+fn spawn_synthesis(
+    job: SynthesisJob,
+    state: &RuntimeState,
+) -> (
+    CancellationToken,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+    SynthesisTask,
+) {
+    let cancellation = CancellationToken::new();
+    let config = SynthesisConfig {
+        resolved: state.resolved.clone(),
+        audio_format: job.format,
+        voice: job.utterance.voice.unwrap_or_else(|| "alloy".into()),
+        speed: job.utterance.speed,
+        instructions: job.utterance.instructions,
+        max_audio_bytes: state.max_audio_bytes,
+        timeout: state.synthesis_timeout,
+        incremental: job.delivery == Delivery::Incremental,
+    };
+    let task_cancellation = cancellation.clone();
+    let (audio_sender, chunks) = tokio::sync::mpsc::channel(4);
+    let task = tokio::spawn(http::synthesize(
+        config,
+        job.text,
+        task_cancellation,
+        audio_sender,
+    ));
+    (cancellation, chunks, task)
+}
+
+/// The hello result and the chosen major: the first offered one this provider
+/// implements (v1 §19).
+fn handle_hello(params: &Value) -> Result<(Session, u64, Value), WireError> {
     let hello: HelloParams = decode_params(params)?;
     if hello
         .versions
@@ -755,12 +760,17 @@ fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
             "protocol versions contain an out-of-range integer",
         ));
     }
-    if hello.protocol != "utterpipe.tts" || !hello.versions.contains(&1) {
+    let major = hello
+        .versions
+        .iter()
+        .copied()
+        .find(|version| matches!(version, 1 | 2));
+    let Some(major) = major.filter(|_| hello.protocol == "utterpipe.tts") else {
         return Err(WireError::new(
             "unsupported_protocol",
-            "the host did not offer utterpipe.tts protocol major 1",
+            "the host did not offer utterpipe.tts protocol major 1 or 2",
         ));
-    }
+    };
     if hello.expected_provider != PROVIDER_SLUG {
         return Err(WireError::new(
             "provider_mismatch",
@@ -789,27 +799,28 @@ fn handle_hello(params: &Value) -> Result<(Session, Value), WireError> {
         "management" => Session::Management,
         _ => return Err(WireError::new("invalid_message", "unknown session type")),
     };
-    Ok((
-        session,
-        json!({
-            "protocol": "utterpipe.tts",
-            "version": 1,
-            "framing": "UTP1",
-            "provider": {
-                "slug": PROVIDER_SLUG,
-                "name": PROVIDER_NAME,
-                "vendor": PROVIDER_VENDOR,
-                "version": PROVIDER_VERSION
-            },
-            "capabilities": ["synthesis", "synthesis.cancel"],
-            "audio_deliveries": supported_audio_deliveries(),
-            "utterance_schema_profile": UTTERANCE_SCHEMA_PROFILE,
-            "provider_options_schema": provider_options_schema(),
-            "management_options_schema": management_options_schema(),
-            "catalogs": [],
-            "import_kinds": []
-        }),
-    ))
+    let mut result = json!({
+        "protocol": "utterpipe.tts",
+        "version": 1,
+        "framing": "UTP1",
+        "provider": {
+            "slug": PROVIDER_SLUG,
+            "name": PROVIDER_NAME,
+            "vendor": PROVIDER_VENDOR,
+            "version": PROVIDER_VERSION
+        },
+        "capabilities": ["synthesis", "synthesis.cancel"],
+        "audio_deliveries": supported_audio_deliveries(),
+        "utterance_schema_profile": UTTERANCE_SCHEMA_PROFILE,
+        "provider_options_schema": provider_options_schema(),
+        "management_options_schema": management_options_schema(),
+        "catalogs": [],
+        "import_kinds": []
+    });
+    if major == 2 {
+        v2::hello_v2(&hello.extensions, &mut result)?;
+    }
+    Ok((session, major, result))
 }
 
 fn initialize_runtime(params: &Value) -> Result<RuntimeState, WireError> {
@@ -1083,6 +1094,24 @@ async fn write_synthesis_outcome<W: AsyncWrite + Unpin>(
             write_error(writer, &active.id, &wire_error).await
         }
     }
+}
+
+/// The `provider.validate` result.
+fn validation_result(options: &ManagementOptions) -> Value {
+    let missing = options.missing_required_options();
+    if missing.is_empty() {
+        return json!({"status": "ready", "issues": []});
+    }
+    let names = missing.join(", ");
+    json!({
+        "status": "incomplete",
+        "issues": [{
+            "severity": "error",
+            "code": "missing_required_options",
+            "message": format!("Required provider options are missing: {names}"),
+            "remediation": format!("Configure these provider options: {names}")
+        }]
+    })
 }
 
 fn http_format_name(format: HttpAudioFormat) -> &'static str {

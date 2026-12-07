@@ -35,6 +35,7 @@ Fixed provider options belong in Agent Speak's `[tts.provider_options]` table:
 | `transport` | no | `loopback_http` (default) or explicit `remote_https` |
 | `api_key` | no | Bearer credential; stored in the host profile |
 | `pcm_sample_rate_hz`, `pcm_channels` | sometimes | Supply both for raw PCM from a compatible endpoint with a nonstandard layout |
+| `max_concurrent_requests` | no | Requests run at once for a protocol v2 host (1–8, default 1); raise only if the server handles parallel requests |
 
 Per-utterance defaults belong in `[tts.utterance_options]`: `voice` (defaults
 to `alloy`), `speed`, and `instructions`. An Agent Speak profile may allow

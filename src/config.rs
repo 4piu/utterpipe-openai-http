@@ -64,6 +64,13 @@ pub struct ProviderOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub api_key: Option<SecretString>,
+    /// Upper bound on concurrent upstream requests (protocol major 2 slots).
+    #[serde(
+        default,
+        deserialize_with = "optional_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_concurrent_requests: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -81,6 +88,8 @@ pub struct ManagementOptions {
     pub pcm_channels: Option<u16>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub api_key: Option<SecretString>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub max_concurrent_requests: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -131,6 +140,8 @@ pub struct ResolvedOptions {
     pub api_key: Option<Arc<SecretString>>,
     pub model: String,
     pub pcm_metadata: Option<PcmMetadata>,
+    /// The most upstream requests this provider may have in flight.
+    pub max_concurrent_requests: u32,
 }
 
 #[derive(Debug, Error)]
@@ -162,6 +173,7 @@ impl ProviderOptions {
         let endpoint = validate_endpoint(&self.base_url, self.transport)?;
         let pcm_metadata = self.resolve_pcm_metadata(&endpoint)?;
         validate_identifier("model", &self.model)?;
+        let max_concurrent_requests = validate_concurrency(self.max_concurrent_requests)?;
         let api_key = match &self.api_key {
             Some(value) => {
                 validate_text_field("api_key", value.as_str(), 1, 4_096)?;
@@ -184,6 +196,7 @@ impl ProviderOptions {
             api_key,
             model: self.model.clone(),
             pcm_metadata,
+            max_concurrent_requests,
         })
     }
 
@@ -241,6 +254,7 @@ impl ManagementOptions {
         if let Some(api_key) = &self.api_key {
             validate_text_field("api_key", api_key.as_str(), 1, 4_096)?;
         }
+        validate_concurrency(self.max_concurrent_requests)?;
         if self.pcm_sample_rate_hz.is_some() != self.pcm_channels.is_some() {
             return Err(ConfigError::Invalid(
                 "pcm_sample_rate_hz and pcm_channels must be configured together",
@@ -437,6 +451,19 @@ fn reject_raw_dot_segments(raw: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// The most upstream requests one provider process may run at once.
+pub const MAX_CONCURRENT_REQUESTS: u32 = 8;
+
+fn validate_concurrency(value: Option<u32>) -> Result<u32, ConfigError> {
+    match value {
+        None => Ok(1),
+        Some(count) if (1..=MAX_CONCURRENT_REQUESTS).contains(&count) => Ok(count),
+        Some(_) => Err(ConfigError::Invalid(
+            "max_concurrent_requests must be from 1 through 8",
+        )),
+    }
+}
+
 #[must_use]
 fn options_schema(required: bool) -> Value {
     let required = if required {
@@ -456,6 +483,11 @@ fn options_schema(required: bool) -> Value {
             "pcm_sample_rate_hz": {"type": "integer", "minimum": 8000, "maximum": 96000},
             "pcm_channels": {"type": "integer", "minimum": 1, "maximum": 2},
             "api_key": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$", "writeOnly": true},
+            "max_concurrent_requests": {
+                "type": "integer", "minimum": 1, "maximum": MAX_CONCURRENT_REQUESTS, "default": 1,
+                "title": "Concurrent requests",
+                "description": "How many speech requests may run at once under protocol major 2. Many self-hosted servers handle one at a time; each request is billed separately."
+            },
         }
     })
 }
@@ -530,6 +562,7 @@ mod tests {
             pcm_sample_rate_hz: None,
             pcm_channels: None,
             api_key: None,
+            max_concurrent_requests: None,
         }
     }
 

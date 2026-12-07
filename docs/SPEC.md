@@ -88,6 +88,7 @@ Runtime options form a closed object:
 | `pcm_sample_rate_hz` | integer | conditional | 8,000–96,000; supplied with `pcm_channels` |
 | `pcm_channels` | integer | conditional | 1 or 2; supplied with `pcm_sample_rate_hz` |
 | `api_key` | string | no | 1–4,096 code points; no Unicode controls; `writeOnly` |
+| `max_concurrent_requests` | integer | no | 1 by default; 1–8; caps protocol major 2 synthesis slots (§11) |
 
 The runtime schema requires `base_url` and `model`. The management
 schema contains the same properties but accepts `{}`. Unknown members and
@@ -193,7 +194,8 @@ the spoken text or an upstream error body in diagnostics.
 
 ## 7. Cancellation and lifecycle
 
-Only one synthesis may be active; another request receives `busy`. The protocol
+Under protocol major 1, only one synthesis may be active; another request
+receives `busy`. Major 2 allows several (§11). The protocol
 reader remains responsive while HTTP work runs. Accepted cancellation stops all
 further audio writes, returns the cancellation response, and then terminates the
 original request with `cancelled`, following UtterPipe's stdout linearization
@@ -256,3 +258,44 @@ bundle no runtime, engine, model, voice, credential, or provider configuration.
 
 Provider license: Apache-2.0. The provider name describes an API shape and does
 not claim endorsement by OpenAI.
+
+## 11. Protocol major 2 (draft)
+
+The provider also implements the draft
+[UtterPipe v2](https://github.com/4piu/utterpipe/blob/main/docs/SPEC-V2.md). It
+selects the first major in the host's `versions` that it implements, so a host
+offering `[2, 1]` gets major 2 and one offering `[1]` gets the session described
+above. The hello exchange stays in UTP1; everything after a major-2 hello result
+uses UTP2.
+
+- **Extensions:** none are implemented. Offers are answered with an empty
+  `extensions` list; a `required` offer fails hello with
+  `unsupported_extension`.
+- **Slots:** hello advertises `max_slots` `{"synthesis":8,"management":1}`.
+  Runtime initialization grants the smallest of the host's request and
+  `max_concurrent_requests` (default 1): the provider cannot tell how many
+  requests the server handles at once. Many self-hosted servers handle one at a
+  time, and each request to a paid service is billed separately; a 429 still
+  ends that request with `rate_limited`, never a retry. Management grants 1.
+  Requesting another class is `invalid_message`.
+- **Concurrency:** each synthesis is one HTTP/1.1 request, so one connection,
+  on the shared client. A request beyond the grant gets `busy`; a request holds
+  its slot until its terminal response, including while audio waits for credit.
+- **Audio:** complete delivery opens its stream with `byte_length` once the
+  whole response has been read and checked; WAV and raw PCM content carries
+  `sample_rate_hz` and `channels`, other encodings do not. Incremental delivery
+  opens the stream at the first response bytes. Audio goes out as credit
+  allows; when the response ends after every byte was sent, the stream closes
+  with an empty `END` frame. The result is `{"audio":{"stream":N}}`. The
+  upstream response is read at its own pace, never paused for credit, so the
+  synthesis deadline does not depend on the host: audio waiting for credit is
+  held in memory, within the negotiated `max_audio_bytes` per request.
+- **Cancellation and limits:** cancel drops the HTTP response and ends an open
+  stream with `ABORT` before the cancel response; the request then ends with
+  `cancelled`. A request that does not stop within the grace period is fatal,
+  as in major 1. Shutdown cancels every active request before answering.
+
+`utterpipe-conformance --major 2` checks this against a speech endpoint:
+concurrent requests, `busy`, cancellation order, and shutdown, in both delivery
+modes. After answering `session.shutdown`, the process exits without waiting
+for the host to close stdin, in both majors.

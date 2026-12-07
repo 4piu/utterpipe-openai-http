@@ -85,7 +85,7 @@ async fn run() -> Result<(), String> {
             println!("slug: {PROVIDER_SLUG}");
             println!("vendor: {PROVIDER_VENDOR}");
             println!("version: {PROVIDER_VERSION}");
-            println!("protocol: utterpipe.tts v1");
+            println!("protocol: utterpipe.tts v1, v2 (draft)");
             println!("delivery: WAV, PCM, MP3, Ogg Opus, AAC, or FLAC");
             println!("capabilities: synthesis, cancellation");
             Ok(())
@@ -108,6 +108,7 @@ async fn run() -> Result<(), String> {
                 pcm_sample_rate_hz,
                 pcm_channels,
                 api_key: None,
+                max_concurrent_requests: None,
             };
             options
                 .validate_and_resolve()
