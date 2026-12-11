@@ -3,7 +3,7 @@
 - Status: implemented
 - Provider slug: `openai-http`
 - Executable: `utterpipe-openai-http`
-- Provider version: `0.1.0`
+- Provider version: `0.2.0`
 - UtterPipe protocol major: `1`
 
 This document is normative for this provider. It supplements the host-neutral
@@ -52,7 +52,7 @@ Hello reports:
   "slug":"openai-http",
   "name":"OpenAI-compatible HTTP TTS provider",
   "vendor":"UtterPipe contributors",
-  "version":"0.1.0"
+  "version":"0.2.0"
 }
 ```
 
