@@ -1,0 +1,30 @@
+name: Licences
+
+# The licence report must match Cargo.lock: check it whenever the inputs
+# change, not first at release time.
+on:
+  push:
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - about.toml
+      - about.hbs
+      - THIRD_PARTY_LICENSES.html
+      - scripts/license-report.sh
+      - .github/workflows/licenses.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.1
+      - name: Check THIRD_PARTY_LICENSES.html
+        run: scripts/license-report.sh --check

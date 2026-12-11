@@ -166,11 +166,7 @@ jobs:
         run: |
           cargo fetch --locked
           cargo install cargo-about --version 0.9.1 --features cli --locked
-          cargo about generate --locked --offline --fail --all-features \
-            about.hbs --output-file "$RUNNER_TEMP/THIRD_PARTY_LICENSES.generated.html"
-          tr -d '\r' < "$RUNNER_TEMP/THIRD_PARTY_LICENSES.generated.html" \
-            > "$RUNNER_TEMP/THIRD_PARTY_LICENSES.normalized.html"
-          cmp THIRD_PARTY_LICENSES.html "$RUNNER_TEMP/THIRD_PARTY_LICENSES.normalized.html"
+          scripts/license-report.sh --check
 
           archive_name="utterpipe-openai-http-$GITHUB_REF_NAME-source"
           mkdir -p dist
