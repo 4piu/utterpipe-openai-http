@@ -26,6 +26,7 @@ jobs:
       - name: Check installer syntax
         run: sh -n install.sh
       - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --all-targets
 
   platform:
@@ -61,4 +62,7 @@ jobs:
           ) | Out-Null
           if ($errors.Count -ne 0) { throw ($errors -join [Environment]::NewLine) }
       - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
       - run: cargo test --locked --all-targets

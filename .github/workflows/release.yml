@@ -42,6 +42,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
           targets: ${{ matrix.target }}
+      # Compiled dependencies, kept even when a run fails so a re-run of
+      # the same tag picks up where it stopped. Our own crate always
+      # rebuilds.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ env.TARGET }}
+          cache-on-failure: true
 
       - name: Verify tag matches package version
         shell: bash
@@ -103,6 +110,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
           targets: x86_64-pc-windows-msvc
+      # Compiled dependencies, kept even when a run fails so a re-run of
+      # the same tag picks up where it stopped. Our own crate always
+      # rebuilds.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ env.TARGET }}
+          cache-on-failure: true
 
       - name: Verify tag matches package version
         shell: pwsh
