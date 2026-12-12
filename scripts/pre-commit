@@ -1,0 +1,6 @@
+#!/usr/bin/env sh
+# Formatting and lint, before each commit (CI runs only the tests).
+# Install once per checkout: ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
+set -e
+cargo fmt --all -- --check || { echo "pre-commit: run cargo fmt" >&2; exit 1; }
+cargo clippy --quiet --locked --all-targets --all-features -- -D warnings
